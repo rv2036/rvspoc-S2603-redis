@@ -35,6 +35,7 @@
  */
 
 #include "lzfP.h"
+#include "rvv.h" /* RVV-accelerated match-length extension */
 
 #define HSIZE (1 << (HLOG))
 
@@ -189,6 +190,24 @@ lzf_compress (const void *const in_data, size_t in_len,
           op [- lit - 1] = lit - 1; /* stop run */
           op -= !lit; /* undo run if length is zero */
 
+#ifdef HAVE_RISCV_RVV
+          /* RVV 1.0 match-length extension. Bytes 0..2 are already known equal
+           * (verified by the hash hit above), so the scalar loop below begins
+           * comparing at index 3 and stops at the first mismatch, capped at
+           * maxlen. The vector scan computes exactly the same `len`: it returns
+           * the common prefix of ref+3/ip+3 over (maxlen-3) bytes. When maxlen
+           * <= 3 the scalar loop always yields len==3, which we reproduce here.
+           * This refactors the LZF inner loop for performance only; the emitted
+           * compressed stream stays a valid LZF stream. */
+          if (rvv_available ())
+            {
+              if (maxlen > 3)
+                len = 3 + (unsigned int) rvv_match_len (ref + 3, ip + 3, maxlen - 3);
+              else
+                len = 3;
+            }
+          else
+#endif
           for (;;)
             {
               if (expect_true (maxlen > 16))

@@ -35,6 +35,7 @@
  */
 
 #include "lzfP.h"
+#include "rvv.h" /* RVV-accelerated copy of disjunct back-references */
 
 #if AVOID_ERRNO
 # define SET_ERRNO(n)
@@ -154,8 +155,10 @@ lzf_decompress (const void *const in_data,  size_t in_len,
 
                 if (op >= ref + len)
                   {
-                    /* disjunct areas */
-                    memcpy (op, ref, len);
+                    /* disjunct areas: copy is RVV-accelerated for longer runs
+                     * (vectorized when running on a RISC-V vector core, plain
+                     * memcpy otherwise). */
+                    rvv_memcpy (op, ref, len);
                     op += len;
                   }
                 else

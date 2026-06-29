@@ -142,8 +142,19 @@ void crc64_init(void) {
     crcspeed64native_init(_crc64, crc64_table);
 }
 
+/* RVV/clmul accelerated CRC-64 (see crc64_rvv.c). Available only on RISC-V
+ * builds with the vector + carryless-multiply extensions; returns 0 otherwise. */
+int crc64_clmul_available(void);
+uint64_t crc64_clmul(uint64_t crc, const void *buf, size_t len);
+
 /* Compute crc64 */
 uint64_t crc64(uint64_t crc, const unsigned char *s, uint64_t l) {
+    /* For large buffers (RDB/AOF persistence) use the vector clmul folding
+     * implementation when the CPU supports it; it is bit-exact with the scalar
+     * slice-by-8 path below. The threshold keeps tiny calls on the scalar path
+     * where the vector setup would not pay off. */
+    if (l >= 1024 && crc64_clmul_available())
+        return crc64_clmul(crc, s, l);
     return crcspeed64native(crc64_table, crc, (void *) s, l);
 }
 
