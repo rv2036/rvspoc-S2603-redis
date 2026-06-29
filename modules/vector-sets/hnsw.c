@@ -93,6 +93,97 @@
 #include <immintrin.h>
 #endif
 
+/* RISC-V Vector (RVV 1.0) acceleration of the distance kernels. The HNSW
+ * neighbor scan is dominated by dot-product / Hamming-distance computations over
+ * the (cache-resident) candidate vectors, which is exactly the compute-bound,
+ * data-parallel shape the vector unit is good at — the same reason the AVX2 /
+ * AVX-512 variants above exist. The kernels are VLEN-agnostic (they use vsetvl,
+ * so one binary runs on any 128/256/512-bit vector core) and their use is gated
+ * at runtime via the HWCAP 'V' bit so the module still loads on non-vector cores. */
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_v_intrinsic)
+#define HAVE_RISCV_RVV
+#include <riscv_vector.h>
+#include <sys/auxv.h>
+
+#ifndef VSET_HWCAP_ISA_V
+#define VSET_HWCAP_ISA_V (1UL << ('V' - 'A'))
+#endif
+
+static int vset_rvv_available(void) {
+    static int cached = -1;
+    if (cached < 0) {
+#if defined(AT_HWCAP)
+        cached = (getauxval(AT_HWCAP) & VSET_HWCAP_ISA_V) ? 1 : 0;
+#else
+        cached = 0;
+#endif
+    }
+    return cached;
+}
+
+/* float32 dot product -> 1 - dot (normalized vectors => cosine distance). */
+static float vectors_distance_float_rvv(const float *x, const float *y, uint32_t dim) {
+    size_t vl, vlmax = __riscv_vsetvlmax_e32m8();
+    vfloat32m8_t vsum = __riscv_vfmv_v_f_f32m8(0.0f, vlmax);
+    for (size_t off = 0; off < dim; off += vl) {
+        vl = __riscv_vsetvl_e32m8(dim - off);
+        vfloat32m8_t vx = __riscv_vle32_v_f32m8(x + off, vl);
+        vfloat32m8_t vy = __riscv_vle32_v_f32m8(y + off, vl);
+        vsum = __riscv_vfmacc_vv_f32m8(vsum, vx, vy, vl);
+    }
+    vfloat32m1_t vred = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvlmax_e32m1());
+    vred = __riscv_vfredusum_vs_f32m8_f32m1(vsum, vred, vlmax);
+    return 1.0f - __riscv_vfmv_f_s_f32m1_f32(vred);
+}
+
+/* int8 (Q8) dot product. Uses widening integer MAC, so the result is bit-exact
+ * with the scalar path (integer addition is associative). */
+static float vectors_distance_q8_rvv(const int8_t *x, const int8_t *y, uint32_t dim,
+                                     float range_a, float range_b) {
+    if (range_a == 0 || range_b == 0) return 1.0f;
+    const float scale_product = (range_a / 127) * (range_b / 127);
+    size_t vl, vlmax = __riscv_vsetvlmax_e32m8();
+    vint32m8_t vsum = __riscv_vmv_v_x_i32m8(0, vlmax);
+    for (size_t off = 0; off < dim; off += vl) {
+        vl = __riscv_vsetvl_e8m2(dim - off);
+        vint8m2_t vx = __riscv_vle8_v_i8m2(x + off, vl);
+        vint8m2_t vy = __riscv_vle8_v_i8m2(y + off, vl);
+        vint16m4_t prod = __riscv_vwmul_vv_i16m4(vx, vy, vl);   /* int8*int8 -> int16 */
+        vsum = __riscv_vwadd_wv_i32m8(vsum, prod, vl);          /* += widened to int32 */
+    }
+    vint32m1_t vred = __riscv_vredsum_vs_i32m8_i32m1(vsum, __riscv_vmv_v_x_i32m1(0, 1), vlmax);
+    int32_t dot = __riscv_vmv_x_s_i32m1_i32(vred);
+    float distance = 1.0f - (float)dot * scale_product;
+    if (distance < 0) distance = 0;
+    else if (distance > 2) distance = 2;
+    return distance;
+}
+
+/* Binary (Hamming) distance: popcount(x XOR y) per 64-bit lane, summed. Uses a
+ * vectorized SWAR popcount so it needs only the base V extension (no Zvbb). */
+static float vectors_distance_bin_rvv(const uint64_t *x, const uint64_t *y, uint32_t dim) {
+    uint32_t len = (dim + 63) / 64;
+    const uint64_t m1 = 0x5555555555555555ULL, m2 = 0x3333333333333333ULL;
+    const uint64_t m4 = 0x0f0f0f0f0f0f0f0fULL, h01 = 0x0101010101010101ULL;
+    size_t vl, vlmax = __riscv_vsetvlmax_e64m8();
+    vuint64m8_t vsum = __riscv_vmv_v_x_u64m8(0, vlmax);
+    for (size_t off = 0; off < len; off += vl) {
+        vl = __riscv_vsetvl_e64m8(len - off);
+        vuint64m8_t v = __riscv_vxor_vv_u64m8(__riscv_vle64_v_u64m8(x + off, vl),
+                                              __riscv_vle64_v_u64m8(y + off, vl), vl);
+        v = __riscv_vsub_vv_u64m8(v, __riscv_vand_vx_u64m8(__riscv_vsrl_vx_u64m8(v, 1, vl), m1, vl), vl);
+        v = __riscv_vadd_vv_u64m8(__riscv_vand_vx_u64m8(v, m2, vl),
+                                  __riscv_vand_vx_u64m8(__riscv_vsrl_vx_u64m8(v, 2, vl), m2, vl), vl);
+        v = __riscv_vand_vx_u64m8(__riscv_vadd_vv_u64m8(v, __riscv_vsrl_vx_u64m8(v, 4, vl), vl), m4, vl);
+        v = __riscv_vsrl_vx_u64m8(__riscv_vmul_vx_u64m8(v, h01, vl), 56, vl);
+        vsum = __riscv_vadd_vv_u64m8(vsum, v, vl);
+    }
+    vuint64m1_t vred = __riscv_vredsum_vs_u64m8_u64m1(vsum, __riscv_vmv_v_x_u64m1(0, 1), vlmax);
+    uint64_t opposite = __riscv_vmv_x_s_u64m1_u64(vred);
+    return (float)opposite * 2 / dim;
+}
+#endif /* HAVE_RISCV_RVV */
+
 #if 0
 #define debugmsg printf
 #else
@@ -379,6 +470,12 @@ float vectors_distance_float(const float *x, const float *y, uint32_t dim) {
     }
 #endif
 
+#if defined(HAVE_RISCV_RVV)
+    if (dim >= 16 && vset_rvv_available()) {
+        return vectors_distance_float_rvv(x, y, dim);
+    }
+#endif
+
     /* Fallback to original scalar implementation */
     float dot0 = 0.0f, dot1 = 0.0f;
     uint32_t i;
@@ -570,6 +667,12 @@ float vectors_distance_q8(const int8_t *x, const int8_t *y, uint32_t dim,
     }
 #endif
 
+#if defined(HAVE_RISCV_RVV)
+    if (dim >= 32 && vset_rvv_available()) {
+        return vectors_distance_q8_rvv(x, y, dim, range_a, range_b);
+    }
+#endif
+
     /* Fallback to scalar implementation */
     // Handle zero vectors special case.
     if (range_a == 0 || range_b == 0) {
@@ -703,6 +806,12 @@ float vectors_distance_bin(const uint64_t *x, const uint64_t *y, uint32_t dim) {
     /* AVX2 path: processes 4 uint64_t (256 bits) per iteration */
     if (dim >= 256 && VSET_USE_AVX2 && VSET_USE_POPCNT) {
         return vectors_distance_bin_avx2(x, y, dim);
+    }
+#endif
+
+#if defined(HAVE_RISCV_RVV)
+    if (dim >= 256 && vset_rvv_available()) {
+        return vectors_distance_bin_rvv(x, y, dim);
     }
 #endif
 
