@@ -384,4 +384,17 @@ void setcpuaffinity(const char *cpulist);
 #endif
 #endif
 
+/* Check for RISC-V Vector extension (RVV 1.0) specific optimizations.
+ *
+ * The vectorized kernels in rvv.c are compiled only when the toolchain exposes
+ * the RVV 1.0 C intrinsics (the <riscv_vector.h> header and the
+ * __riscv_v_intrinsic feature-test macro defined by GCC >= 14 / Clang >= 16
+ * when -march includes the 'v' extension, e.g. rv64gcv). The actual use of the
+ * vectorized path is additionally gated at runtime (see rvv_available()) so a
+ * single binary can run on cores with or without the vector unit. This mirrors
+ * the HAVE_AVX2 / HAVE_AARCH64_NEON detection blocks above. */
+#if defined(__riscv) && (__riscv_xlen == 64) && defined(__riscv_v_intrinsic)
+#define HAVE_RISCV_RVV
+#endif
+
 #endif
