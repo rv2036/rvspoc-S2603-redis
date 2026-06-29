@@ -30,6 +30,10 @@
 #include <arm_neon.h>
 #endif
 
+#ifdef HAVE_RISCV_RVV
+#include <riscv_vector.h>
+#endif
+
 #undef MAX
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
@@ -206,7 +210,7 @@ struct hllhdr {
 
 static char *invalid_hll_err = "-INVALIDOBJ Corrupted HLL object detected";
 
-#if defined(HAVE_AVX2) || defined(HAVE_AARCH64_NEON)
+#if defined(HAVE_AVX2) || defined(HAVE_AARCH64_NEON) || defined(HAVE_RISCV_RVV)
 static int simd_enabled = 1;
 #endif
 
@@ -220,6 +224,13 @@ static int simd_enabled = 1;
 #define HLL_USE_NEON (simd_enabled)
 #else
 #define HLL_USE_NEON 0
+#endif
+
+#ifdef HAVE_RISCV_RVV
+/* Use the RVV path when the vector unit is present at runtime (rvv_available). */
+#define HLL_USE_RVV (simd_enabled && rvv_available())
+#else
+#define HLL_USE_RVV 0
 #endif
 
 /* =========================== Low level bit macros ========================= */
@@ -1304,6 +1315,46 @@ void hllMergeDenseAarch64(uint8_t *reg_raw, const uint8_t *reg_dense) {
 }
 #endif /* HAVE_AARCH64_NEON */
 
+#ifdef HAVE_RISCV_RVV
+/* RVV 1.0 version of hllMergeDense. Each 4 registers (6 bits each) are packed in
+ * 3 bytes; we deinterleave the packed stream with a 3-field segment load, unpack
+ * the four 6-bit fields with pure vector ALU, max-merge with the raw registers
+ * (loaded/stored with a 4-field segment load/store) and write them back. The
+ * segment loads keep the accesses contiguous (no slow vector gather), and the
+ * exact 12288/16384-byte sizes mean there is no over-read so all 4096 groups are
+ * handled in the vector loop. Requires HLL_REGISTERS==16384 && HLL_BITS==6. */
+void hllMergeDenseRVV(uint8_t *reg_raw, const uint8_t *reg_dense) {
+    const uint8_t *d = reg_dense;
+    uint8_t *t = reg_raw;
+    size_t n = HLL_REGISTERS / 4; /* groups of 4 registers (3 packed bytes) */
+    for (size_t i = 0; i < n;) {
+        size_t vl = __riscv_vsetvl_e8m2(n - i);
+        vuint8m2x3_t in = __riscv_vlseg3e8_v_u8m2x3(d, vl);
+        vuint8m2_t b0 = __riscv_vget_v_u8m2x3_u8m2(in, 0);
+        vuint8m2_t b1 = __riscv_vget_v_u8m2x3_u8m2(in, 1);
+        vuint8m2_t b2 = __riscv_vget_v_u8m2x3_u8m2(in, 2);
+        vuint8m2_t r0 = __riscv_vand_vx_u8m2(b0, 0x3f, vl);
+        vuint8m2_t r1 = __riscv_vand_vx_u8m2(__riscv_vor_vv_u8m2(
+            __riscv_vsrl_vx_u8m2(b0, 6, vl), __riscv_vsll_vx_u8m2(b1, 2, vl), vl), 0x3f, vl);
+        vuint8m2_t r2 = __riscv_vand_vx_u8m2(__riscv_vor_vv_u8m2(
+            __riscv_vsrl_vx_u8m2(b1, 4, vl), __riscv_vsll_vx_u8m2(b2, 4, vl), vl), 0x3f, vl);
+        vuint8m2_t r3 = __riscv_vsrl_vx_u8m2(b2, 2, vl);
+        vuint8m2x4_t zin = __riscv_vlseg4e8_v_u8m2x4(t, vl);
+        vuint8m2_t z0 = __riscv_vmaxu_vv_u8m2(__riscv_vget_v_u8m2x4_u8m2(zin, 0), r0, vl);
+        vuint8m2_t z1 = __riscv_vmaxu_vv_u8m2(__riscv_vget_v_u8m2x4_u8m2(zin, 1), r1, vl);
+        vuint8m2_t z2 = __riscv_vmaxu_vv_u8m2(__riscv_vget_v_u8m2x4_u8m2(zin, 2), r2, vl);
+        vuint8m2_t z3 = __riscv_vmaxu_vv_u8m2(__riscv_vget_v_u8m2x4_u8m2(zin, 3), r3, vl);
+        vuint8m2x4_t zo = __riscv_vundefined_u8m2x4();
+        zo = __riscv_vset_v_u8m2_u8m2x4(zo, 0, z0);
+        zo = __riscv_vset_v_u8m2_u8m2x4(zo, 1, z1);
+        zo = __riscv_vset_v_u8m2_u8m2x4(zo, 2, z2);
+        zo = __riscv_vset_v_u8m2_u8m2x4(zo, 3, z3);
+        __riscv_vsseg4e8_v_u8m2x4(t, zo, vl);
+        i += vl; d += 3 * vl; t += 4 * vl;
+    }
+}
+#endif /* HAVE_RISCV_RVV */
+
 /* Merge dense-encoded registers to raw registers array. */
 void hllMergeDense(uint8_t* reg_raw, const uint8_t* reg_dense) {
 #if HLL_REGISTERS == 16384 && HLL_BITS == 6
@@ -1316,6 +1367,12 @@ void hllMergeDense(uint8_t* reg_raw, const uint8_t* reg_dense) {
 #ifdef HAVE_AARCH64_NEON
     if (HLL_USE_NEON) {
         hllMergeDenseAarch64(reg_raw, reg_dense);
+        return;
+    }
+#endif
+#ifdef HAVE_RISCV_RVV
+    if (HLL_USE_RVV) {
+        hllMergeDenseRVV(reg_raw, reg_dense);
         return;
     }
 #endif
@@ -1545,6 +1602,35 @@ void hllDenseCompressAarch64(uint8_t *reg_dense, const uint8_t *reg_raw) {
 }
 #endif
 
+#ifdef HAVE_RISCV_RVV
+/* RVV 1.0 version of hllDenseCompress: the inverse of hllMergeDenseRVV. Load 4
+ * raw registers per group with a 4-field segment load, repack the four 6-bit
+ * fields into 3 bytes with pure vector ALU, and store with a 3-field segment
+ * store. Requires HLL_REGISTERS==16384 && HLL_BITS==6. */
+void hllDenseCompressRVV(uint8_t *reg_dense, const uint8_t *reg_raw) {
+    const uint8_t *r = reg_raw;
+    uint8_t *t = reg_dense;
+    size_t n = HLL_REGISTERS / 4;
+    for (size_t i = 0; i < n;) {
+        size_t vl = __riscv_vsetvl_e8m2(n - i);
+        vuint8m2x4_t in = __riscv_vlseg4e8_v_u8m2x4(r, vl);
+        vuint8m2_t r0 = __riscv_vand_vx_u8m2(__riscv_vget_v_u8m2x4_u8m2(in, 0), 0x3f, vl);
+        vuint8m2_t r1 = __riscv_vand_vx_u8m2(__riscv_vget_v_u8m2x4_u8m2(in, 1), 0x3f, vl);
+        vuint8m2_t r2 = __riscv_vand_vx_u8m2(__riscv_vget_v_u8m2x4_u8m2(in, 2), 0x3f, vl);
+        vuint8m2_t r3 = __riscv_vand_vx_u8m2(__riscv_vget_v_u8m2x4_u8m2(in, 3), 0x3f, vl);
+        vuint8m2_t b0 = __riscv_vor_vv_u8m2(r0, __riscv_vsll_vx_u8m2(r1, 6, vl), vl);
+        vuint8m2_t b1 = __riscv_vor_vv_u8m2(__riscv_vsrl_vx_u8m2(r1, 2, vl), __riscv_vsll_vx_u8m2(r2, 4, vl), vl);
+        vuint8m2_t b2 = __riscv_vor_vv_u8m2(__riscv_vsrl_vx_u8m2(r2, 4, vl), __riscv_vsll_vx_u8m2(r3, 2, vl), vl);
+        vuint8m2x3_t zo = __riscv_vundefined_u8m2x3();
+        zo = __riscv_vset_v_u8m2_u8m2x3(zo, 0, b0);
+        zo = __riscv_vset_v_u8m2_u8m2x3(zo, 1, b1);
+        zo = __riscv_vset_v_u8m2_u8m2x3(zo, 2, b2);
+        __riscv_vsseg3e8_v_u8m2x3(t, zo, vl);
+        i += vl; r += 4 * vl; t += 3 * vl;
+    }
+}
+#endif /* HAVE_RISCV_RVV */
+
 /* Compress raw registers to dense representation. */
 void hllDenseCompress(uint8_t *reg_dense, const uint8_t *reg_raw) {
 #if HLL_REGISTERS == 16384 && HLL_BITS == 6
@@ -1558,6 +1644,12 @@ void hllDenseCompress(uint8_t *reg_dense, const uint8_t *reg_raw) {
 #ifdef HAVE_AARCH64_NEON
     if (HLL_USE_NEON) {
         hllDenseCompressAarch64(reg_dense, reg_raw);
+        return;
+    }
+#endif
+#ifdef HAVE_RISCV_RVV
+    if (HLL_USE_RVV) {
+        hllDenseCompressRVV(reg_dense, reg_raw);
         return;
     }
 #endif
@@ -2002,18 +2094,18 @@ void pfdebugCommand(client *c) {
         if (c->argc != 3) goto arityerr;
 
         if (!strcasecmp(c->argv[2]->ptr, "on")) {
-#if defined(HAVE_AVX2) || defined(HAVE_AARCH64_NEON)
+#if defined(HAVE_AVX2) || defined(HAVE_AARCH64_NEON) || defined(HAVE_RISCV_RVV)
             simd_enabled = 1;
 #endif
         } else if (!strcasecmp(c->argv[2]->ptr, "off")) {
-#if defined(HAVE_AVX2) || defined(HAVE_AARCH64_NEON)
+#if defined(HAVE_AVX2) || defined(HAVE_AARCH64_NEON) || defined(HAVE_RISCV_RVV)
             simd_enabled = 0;
 #endif
         } else {
             addReplyError(c, "Argument must be ON or OFF");
         }
 
-        addReplyStatus(c, HLL_USE_AVX2 || HLL_USE_NEON ? "enabled" : "disabled");
+        addReplyStatus(c, HLL_USE_AVX2 || HLL_USE_NEON || HLL_USE_RVV ? "enabled" : "disabled");
 
         return;
     }
