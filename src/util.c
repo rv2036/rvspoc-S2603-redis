@@ -51,6 +51,7 @@
 #include "util.h"
 #include "sha256.h"
 #include "config.h"
+#include "rvv.h" /* rvv_memchr for the glob '*' fast-forward scan */
 
 #define UNUSED(x) ((void)(x))
 
@@ -77,14 +78,34 @@ static int stringmatchlen_impl(const char *pattern, int patternLen,
             }
             if (patternLen == 1)
                 return 1; /* match */
-            while(stringLen) {
-                if (stringmatchlen_impl(pattern+1, patternLen-1,
-                            string, stringLen, nocase, skipLongerMatches, nesting+1))
-                    return 1; /* match */
-                if (*skipLongerMatches)
-                    return 0; /* no match */
-                string++;
-                stringLen--;
+            /* Fast-forward: when the first pattern character after the star(s)
+             * is a plain literal, only string positions equal to it can start a
+             * match, so jump straight to the next such position with a
+             * (RVV-accelerated) vectorized scan instead of recursing at every
+             * position. This is a pure optimization: a skipped position would
+             * fail immediately on that literal in the recursion, with no side
+             * effect (only '*' sets *skipLongerMatches, and the recursion
+             * compares the literal before reaching any nested '*'). Case
+             * insensitive matching stays on the original per-position path. */
+            {
+                int starc = (unsigned char)pattern[1];
+                int literal_next = !nocase && starc != '?' &&
+                                   starc != '[' && starc != '\\';
+                while(stringLen) {
+                    if (literal_next) {
+                        const char *hit = rvv_memchr(string, starc, stringLen);
+                        if (hit == NULL) break; /* no candidate position remains */
+                        stringLen -= (int)(hit - string);
+                        string = hit;
+                    }
+                    if (stringmatchlen_impl(pattern+1, patternLen-1,
+                                string, stringLen, nocase, skipLongerMatches, nesting+1))
+                        return 1; /* match */
+                    if (*skipLongerMatches)
+                        return 0; /* no match */
+                    string++;
+                    stringLen--;
+                }
             }
             /* There was no match for the rest of the pattern starting
              * from anywhere in the rest of the string. If there were

@@ -336,6 +336,10 @@ int dictSdsCompareKV(dictCmpCache *cache, const void *sdsKey1, const void *sdsKe
     size_t l1 = cache->data[0].sz;
     size_t l2 = sdslen((sds)sdsKey2);
     if (l1 != l2) return 0;
+    /* Use the RVV-accelerated equality test for long keys; for short keys the
+     * libc memcmp avoids the vector setup overhead (rvv_memequal also falls
+     * back to memcmp when the vector unit is unavailable). */
+    if (l1 >= 64) return rvv_memequal(sdsKey1, sdsKey2, l1);
     return memcmp(sdsKey1, sdsKey2, l1) == 0;
 }
 
@@ -371,6 +375,8 @@ int dictSdsKeyCompare(dictCmpCache *cache, const void *key1,
     l1 = sdslen((sds)key1);
     l2 = sdslen((sds)key2);
     if (l1 != l2) return 0;
+    /* RVV-accelerated equality test for long keys (see dictSdsCompareKV). */
+    if (l1 >= 64) return rvv_memequal(key1, key2, (size_t)l1);
     return memcmp(key1, key2, l1) == 0;
 }
 

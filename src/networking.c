@@ -3063,8 +3063,11 @@ int processInlineBuffer(client *c, pendingCommand *pcmd) {
     sds *argv, aux;
     size_t querylen;
 
-    /* Search for end of line */
-    newline = strchr(c->querybuf+c->qb_pos,'\n');
+    /* Search for end of line. The scan is RVV-accelerated when running on a
+     * RISC-V core that exposes the vector unit; bounded by the buffered length
+     * it is equivalent to strchr() over the NUL-terminated sds. */
+    newline = rvv_memchr(c->querybuf+c->qb_pos,'\n',
+                         sdslen(c->querybuf)-c->qb_pos);
 
     /* Nothing to do without a \r\n */
     if (newline == NULL) {
@@ -3216,8 +3219,10 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
         /* The pending command should have been reset */
         serverAssertWithInfo(c,NULL,pcmd->argc == 0);
 
-        /* Multi bulk length cannot be read without a \r\n */
-        newline = strchr(c->querybuf+c->qb_pos,'\r');
+        /* Multi bulk length cannot be read without a \r\n. The CR scan is
+         * RVV-accelerated when available; bounded by the buffered length it is
+         * equivalent to the original strchr() over the NUL-terminated sds. */
+        newline = rvv_memchr(c->querybuf+c->qb_pos,'\r',querybuf_len-c->qb_pos);
         if (newline == NULL) {
             if (querybuf_len-c->qb_pos > PROTO_INLINE_MAX_SIZE) {
                 pcmd->read_error = CLIENT_READ_TOO_BIG_MBULK_COUNT_STRING;
@@ -3296,7 +3301,7 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
     while(c->multibulklen) {
         /* Read bulk length if unknown */
         if (c->bulklen == -1) {
-            newline = memchr(c->querybuf+c->qb_pos,'\r',sdslen(c->querybuf) - c->qb_pos);
+            newline = rvv_memchr(c->querybuf+c->qb_pos,'\r',sdslen(c->querybuf) - c->qb_pos);
             if (newline == NULL) {
                 if (querybuf_len-c->qb_pos > PROTO_INLINE_MAX_SIZE) {
                     pcmd->read_error = CLIENT_READ_TOO_BIG_BUCK_COUNT_STRING;

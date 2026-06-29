@@ -93,6 +93,7 @@ struct RedisModuleKeyOptCtx {
 #include "endianconv.h"
 #include "crc64.h"
 #include "keymeta.h"
+#include "rvv.h" /* RISC-V Vector (RVV 1.0) accelerated primitives */
 
 struct hdr_histogram;
 
