@@ -375,6 +375,11 @@ static inline long long redisPopcountAuto(const unsigned char *p, long count) {
         return redisPopCountAvx2((void*)p, count);
     }
 #endif
+#ifdef HAVE_RISCV_RVV
+    if (rvv_available()) {
+        return (long long)rvv_popcount(p, count);
+    }
+#endif
 #ifdef HAVE_AARCH64_NEON
     return redisPopCountAarch64((void*)p, count);
 #else
@@ -1342,6 +1347,58 @@ void bitopCommand(client *c) {
             minlen -= j;
 
             useAVX = 1;
+        }
+#endif
+
+#if defined(HAVE_RISCV_RVV)
+        /* RVV 1.0 fast path for all BITOP operators (full parity with the
+         * AVX2/AVX512 paths: AND/OR/XOR/NOT/DIFF/DIFF1/ANDOR/ONE). The kernels
+         * process the shared prefix (minlen); the remaining bytes [minlen, maxlen)
+         * where some keys are exhausted are handled by the generic byte loop
+         * below, exactly as the AVX and word-at-a-time paths do. */
+        if (!useAVX && rvv_available() && minlen >= 64) {
+            int handled = 1;
+            switch (op) {
+            case BITOP_NOT:
+                rvv_bitop_not(res, src[0], minlen);
+                break;
+            case BITOP_AND:
+            case BITOP_OR:
+            case BITOP_XOR:
+                memcpy(res, src[0], minlen);
+                for (i = 1; i < numkeys; i++) {
+                    if (op == BITOP_AND)     rvv_bitop_and(res, src[i], minlen);
+                    else if (op == BITOP_OR) rvv_bitop_or (res, src[i], minlen);
+                    else                     rvv_bitop_xor(res, src[i], minlen);
+                }
+                break;
+            case BITOP_DIFF:
+            case BITOP_DIFF1:
+            case BITOP_ANDOR:
+                /* res = disjunction of keys 1..numkeys-1 (0 if only the first key) */
+                if (numkeys >= 2) {
+                    memcpy(res, src[1], minlen);
+                    for (i = 2; i < numkeys; i++) rvv_bitop_or(res, src[i], minlen);
+                } else {
+                    memset(res, 0, minlen);
+                }
+                /* then combine with the first key */
+                if (op == BITOP_ANDOR)     rvv_bitop_and   (res, src[0], minlen); /* key0 & disj  */
+                else if (op == BITOP_DIFF) rvv_bitop_notand(res, src[0], minlen); /* key0 & ~disj */
+                else                       rvv_bitop_andnot(res, src[0], minlen); /* ~key0 & disj */
+                break;
+            case BITOP_ONE:
+                rvv_bitop_one(res, (const unsigned char *const *)src, numkeys, minlen);
+                break;
+            default:
+                handled = 0; /* unknown op: fall through to the generic path */
+                break;
+            }
+            if (handled) {
+                j = minlen;       /* bytes consumed; tail loop resumes from here */
+                minlen = 0;
+                useAVX = 1;
+            }
         }
 #endif
 
