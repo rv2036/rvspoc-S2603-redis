@@ -9,6 +9,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"
 #include "ctype.h"
 
 #ifdef HAVE_AVX2
@@ -86,7 +87,7 @@ long long redisPopcount(void *s, long count) {
         /* Use separate counters to make the CPU think there are no
          * dependencies between these popcnt operations. */
         uint64_t cnt[4];
-        memset(cnt, 0, sizeof(cnt));
+        MC_MEMSET(cnt, 0, sizeof(cnt));
 
         /* Count bits 32 bytes at a time by using popcnt.
          * Unroll the loop to avoid the overhead of a single popcnt per iteration,
@@ -329,7 +330,7 @@ long long redisPopCountAvx2(void *s, long count) {
 
     /* Use separate counters to avoid dependencies, similar to regular redisPopcount */
     uint64_t cnt[4];
-    memset(cnt, 0, sizeof(cnt));
+    MC_MEMSET(cnt, 0, sizeof(cnt));
 
     /* Process 32 bytes at a time using POPCNT on 64-bit chunks */
     while (count >= 32) {
@@ -1365,7 +1366,7 @@ void bitopCommand(client *c) {
              * in `lres` and later compute the final operation using the first
              * source key. */
             if (op != BITOP_DIFF && op != BITOP_DIFF1 && op != BITOP_ANDOR)
-                memcpy(lres,src[0],minlen);
+                MC_MEMCPY(lres,src[0],minlen);
 
             /* Different branches per different operations for speed (sorry). */
             if (op == BITOP_AND) {
@@ -1471,7 +1472,7 @@ void bitopCommand(client *c) {
                 unsigned long lcommon_bits[4];
 
                 while(minlen >= sizeof(unsigned long)*4) {
-                    memset(lcommon_bits, 0, sizeof(lcommon_bits));
+                    MC_MEMSET(lcommon_bits, 0, sizeof(lcommon_bits));
 
                     for (i = 1; i < numkeys; i++) {
                         lcommon_bits[0] |= (lres[0] & lp[i][k+0]);
@@ -2079,7 +2080,7 @@ void bitfieldGeneric(client *c, int flags) {
              * copy up to 9 bytes to a local buffer, so that we can easily
              * execute up to 64 bit operations that are at actual string
              * object boundaries. */
-            memset(buf,0,9);
+            MC_MEMSET(buf,0,9);
             int i;
             uint64_t byte = thisop->offset >> 3;
             for (i = 0; i < 9; i++) {

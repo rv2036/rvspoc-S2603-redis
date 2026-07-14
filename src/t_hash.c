@@ -11,6 +11,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"
 #include "redisassert.h"
 #include "ebuckets.h"
 #include "entry.h"
@@ -495,7 +496,7 @@ static void listpackExUpdateExpiry(robj *o, sds field,
         if (slen > sizeof(tmp))
             tmpval = sdsnewlen(valstr, slen);
         else
-            memcpy(tmp, valstr, slen);
+            MC_MEMCPY(tmp, valstr, slen);
     }
 
     /* Delete field name, value and expiry time */
@@ -1773,7 +1774,7 @@ robj *hashTypeDup(kvobj *o, uint64_t *minHashExpire) {
         unsigned char *zl = o->ptr;
         size_t sz = lpBytes(zl);
         unsigned char *new_zl = zmalloc(sz);
-        memcpy(new_zl, zl, sz);
+        MC_MEMCPY(new_zl, zl, sz);
         hobj = createObject(OBJ_HASH, new_zl);
         hobj->encoding = OBJ_ENCODING_LISTPACK;
     } else if(o->encoding == OBJ_ENCODING_LISTPACK_EX) {
@@ -1786,7 +1787,7 @@ robj *hashTypeDup(kvobj *o, uint64_t *minHashExpire) {
 
         size_t sz = lpBytes(lpt->lp);
         dup->lp = lpNew(sz);
-        memcpy(dup->lp, lpt->lp, sz);
+        MC_MEMCPY(dup->lp, lpt->lp, sz);
 
         hobj = createObject(OBJ_HASH, dup);
         hobj->encoding = OBJ_ENCODING_LISTPACK_EX;
@@ -3767,7 +3768,7 @@ typedef struct {
 static int parseHashCommandArgs(client *c, HashCommandArgs *args,
                                 long long basetime, int unit)
 {
-    memset(args, 0, sizeof(*args));
+    MC_MEMSET(args, 0, sizeof(*args));
     args->fieldsPos = -1;
     args->expireTimePos = 2;
 

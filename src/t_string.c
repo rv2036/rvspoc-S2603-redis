@@ -8,6 +8,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"      /* S2603 RVV: MC_* dispatch (SETRANGE value copy) */
 #include "cluster.h"
 #include "xxhash.h"
 #include <float.h>
@@ -300,7 +301,7 @@ typedef struct {
  */
 int parseExtendedStringArgumentsOrReply(client *c, int start_pos, extendedStringArgs *args, int command_type) {
     /* Initialize arguments to defaults */
-    memset(args, 0, sizeof(*args));
+    MC_MEMSET(args, 0, sizeof(*args));
     args->expire_pos = -1;
     args->unit = UNIT_SECONDS;
 
@@ -637,7 +638,7 @@ void setrangeCommand(client *c) {
         kv->ptr = sdsgrowzero(kv->ptr,offset+value_len);
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), kv, oldsize, kvobjAllocSize(kv));
-        memcpy((char*)kv->ptr+offset,value,value_len);
+        MC_MEMCPY((char*)kv->ptr+offset,value,value_len);   /* S2603 RVV: SETRANGE value write */
         keyModified(c,c->db,c->argv[1],kv,1);
         notifyKeyspaceEvent(NOTIFY_STRING,
             "setrange",c->argv[1],c->db->id);
@@ -1027,7 +1028,7 @@ typedef struct {
 /* The parseIncrExArgumentsOrReply() function performs validation for INCREX command.
  * If there are any syntax violations C_ERR is returned else C_OK is returned. */
 static int parseIncrExArgumentsOrReply(client *c, int start_pos, incrExArgs *args) {
-    memset(args, 0, sizeof(*args));
+    MC_MEMSET(args, 0, sizeof(*args));
     args->unit = UNIT_SECONDS;
     args->incr_ll = 1;
     args->lb_ll = LLONG_MIN;

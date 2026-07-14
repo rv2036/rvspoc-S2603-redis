@@ -8,6 +8,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"
 #include "bio.h"
 #include "rio.h"
 #include "functions.h"
@@ -1548,7 +1549,7 @@ int loadSingleAppendOnlyFile(char *filename) {
      * or old style RDB-preamble AOF). In that case we need to load the RDB file 
      * and later continue loading the AOF tail if it is an old style RDB-preamble AOF. */
     char sig[5]; /* "REDIS" */
-    if (fread(sig,1,5,fp) != 5 || memcmp(sig,"REDIS",5) != 0) {
+    if (fread(sig,1,5,fp) != 5 || MC_MEMCMP(sig,"REDIS",5) != 0) {
         /* Not in RDB format, seek back at 0 offset. */
         if (fseek(fp,0,SEEK_SET) == -1) goto readerr;
     } else {

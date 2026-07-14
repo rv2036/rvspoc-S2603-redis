@@ -42,6 +42,7 @@
  * from tail to head, useful for ZREVRANGE. */
 #include "fast_float_strtod.h"
 #include "server.h"
+#include "rvv.h"
 #include "intset.h"  /* Compact integer set structure */
 #include <math.h>
 
@@ -1000,7 +1001,7 @@ static int zzlCompareElements(unsigned char *eptr, unsigned char *cstr, unsigned
     }
 
     minlen = (vlen < clen) ? vlen : clen;
-    cmp = memcmp(vstr,cstr,minlen);
+    cmp = MC_MEMCMP(vstr,cstr,minlen);
     if (cmp == 0) return vlen-clen;
     return cmp;
 }
@@ -1878,7 +1879,7 @@ robj *zsetDup(robj *o) {
         unsigned char *zl = o->ptr;
         size_t sz = lpBytes(zl);
         unsigned char *new_zl = zmalloc(sz);
-        memcpy(new_zl, zl, sz);
+        MC_MEMCPY(new_zl, zl, sz);
         zobj = createObject(OBJ_ZSET, new_zl);
         zobj->encoding = OBJ_ENCODING_LISTPACK;
     } else if (o->encoding == OBJ_ENCODING_SKIPLIST) {
@@ -2470,7 +2471,7 @@ int zuiNext(zsetopsrc *op, zsetopval *val) {
 
     zuiDiscardDirtyValue(val);
 
-    memset(val,0,sizeof(zsetopval));
+    MC_MEMSET(val,0,sizeof(zsetopval));
 
     if (op->type == OBJ_SET) {
         iterset *it = &op->iter.set;
@@ -2727,7 +2728,7 @@ static void zdiffAlgorithm1(zsetopsrc *src, long setnum, zset *dstzset, size_t *
      * duplicated elements ASAP. */
     qsort(src+1,setnum-1,sizeof(zsetopsrc),zuiCompareByRevCardinality);
 
-    memset(&zval, 0, sizeof(zval));
+    MC_MEMSET(&zval, 0, sizeof(zval));
     zuiInitIterator(&src[0]);
     while (zuiNext(&src[0],&zval)) {
         double value;
@@ -2784,7 +2785,7 @@ static void zdiffAlgorithm2(zsetopsrc *src, long setnum, zset *dstzset, size_t *
     for (j = 0; j < setnum; j++) {
         if (zuiLength(&src[j]) == 0) continue;
 
-        memset(&zval, 0, sizeof(zval));
+        MC_MEMSET(&zval, 0, sizeof(zval));
         zuiInitIterator(&src[j]);
         while (zuiNext(&src[j],&zval)) {
             if (j == 0) {
@@ -3020,7 +3021,7 @@ void zunionInterDiffGenericCommand(client *c, robj *dstkey, int numkeysIndex, in
         dstobj = createZsetObject();
         dstzset = dstobj->ptr;
     }
-    memset(&zval, 0, sizeof(zval));
+    MC_MEMSET(&zval, 0, sizeof(zval));
 
     if (op == SET_OP_INTER) {
         /* Skip everything if the smallest input is empty. */
@@ -3377,7 +3378,7 @@ static void zrangeResultFinalizeStore(zrange_result_handler *handler, size_t res
 static void zrangeResultHandlerInit(zrange_result_handler *handler,
     client *client, zrange_consumer_type type)
 {
-    memset(handler, 0, sizeof(*handler));
+    MC_MEMSET(handler, 0, sizeof(*handler));
 
     handler->client = client;
 
@@ -4580,7 +4581,7 @@ void zrandmemberWithCountCommand(client *c, long l, int withscores) {
     src.type = zsetobj->type;
     src.encoding = zsetobj->encoding;
     zuiInitIterator(&src);
-    memset(&zval, 0, sizeof(zval));
+    MC_MEMSET(&zval, 0, sizeof(zval));
 
     /* Initiate reply count, RESP3 responds with nested array, RESP2 with flat one. */
     long reply_size = count < size ? count : size;

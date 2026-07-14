@@ -11,6 +11,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"
 #include "cluster.h"
 #include "redisassert.h"
 

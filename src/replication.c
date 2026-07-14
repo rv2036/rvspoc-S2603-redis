@@ -27,6 +27,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"
 #include "cluster.h"
 #include "cluster_slot_stats.h"
 #include "bio.h"
@@ -515,7 +516,7 @@ static void replBufWriterAppendSlow(replBufWriter *wr, const char *buf, size_t l
         size_t avail = wr->tail ? wr->tail->size - wr->tail->used : 0;
         if (avail > 0) {
             size_t copy = (avail >= len) ? len : avail;
-            memcpy(wr->tail->buf + wr->tail->used, buf, copy);
+            MC_MEMCPY(wr->tail->buf + wr->tail->used, buf, copy);
             wr->tail->used += copy;
             wr->total_len += copy;
             buf += copy;
@@ -533,7 +534,7 @@ static void replBufWriterAppendSlow(replBufWriter *wr, const char *buf, size_t l
 static inline void replBufWriterAppend(replBufWriter *wr, const char *buf, size_t len) {
     size_t avail = wr->tail ? wr->tail->size - wr->tail->used : 0;
     if (len > 0 && avail >= len) {
-        memcpy(wr->tail->buf + wr->tail->used, buf, len);
+        MC_MEMCPY(wr->tail->buf + wr->tail->used, buf, len);
         wr->tail->used += len;
         wr->total_len += len;
         return;
@@ -2077,7 +2078,7 @@ void changeReplicationId(void) {
  * example, after a full resynchronization, when we start a new replication
  * history. */
 void clearReplicationId2(void) {
-    memset(server.replid2,'0',sizeof(server.replid));
+    MC_MEMSET(server.replid2,'0',sizeof(server.replid));
     server.replid2[CONFIG_RUN_ID_SIZE] = '\0';
     server.second_replid_offset = -1;
 }
@@ -2088,7 +2089,7 @@ void clearReplicationId2(void) {
  * so that it can serve PSYNC requests performed using the master
  * replication ID. */
 void shiftReplicationId(void) {
-    memcpy(server.replid2,server.replid,sizeof(server.replid));
+    MC_MEMCPY(server.replid2,server.replid,sizeof(server.replid));
     /* We set the second replid offset to the master offset + 1, since
      * the slave will ask for the first byte it has not yet received, so
      * we need to add one to the offset: for example if, as a slave, we are
@@ -2190,7 +2191,7 @@ void replicationCreateMasterClient(connection *conn, int dbid) {
     server.master->reploff = server.master_initial_offset;
     server.master->read_reploff = server.master->reploff;
     server.master->user = NULL; /* This client can do everything. */
-    memcpy(server.master->replid, server.master_replid,
+    MC_MEMCPY(server.master->replid, server.master_replid,
         sizeof(server.master_replid));
     /* If master offset is set to -1, this master is old and is not
      * PSYNC capable, so we flag it accordingly. */
@@ -2313,8 +2314,8 @@ void readSyncBulkPayload(connection *conn) {
          * collision with the actual file content can be ignored. */
         if (strncmp(buf+1,"EOF:",4) == 0 && strlen(buf+5) >= CONFIG_RUN_ID_SIZE) {
             usemark = 1;
-            memcpy(eofmark,buf+5,CONFIG_RUN_ID_SIZE);
-            memset(lastbytes,0,CONFIG_RUN_ID_SIZE);
+            MC_MEMCPY(eofmark,buf+5,CONFIG_RUN_ID_SIZE);
+            MC_MEMSET(lastbytes,0,CONFIG_RUN_ID_SIZE);
             /* Set any repl_transfer_size to avoid entering this code path
              * at the next call. */
             server.repl_transfer_size = 0;
@@ -2363,14 +2364,14 @@ void readSyncBulkPayload(connection *conn) {
             /* Update the last bytes array, and check if it matches our
              * delimiter. */
             if (nread >= CONFIG_RUN_ID_SIZE) {
-                memcpy(lastbytes,buf+nread-CONFIG_RUN_ID_SIZE,
+                MC_MEMCPY(lastbytes,buf+nread-CONFIG_RUN_ID_SIZE,
                        CONFIG_RUN_ID_SIZE);
             } else {
                 int rem = CONFIG_RUN_ID_SIZE-nread;
-                memmove(lastbytes,lastbytes+nread,rem);
-                memcpy(lastbytes+rem,buf,nread);
+                MC_MEMMOVE(lastbytes,lastbytes+nread,rem);
+                MC_MEMCPY(lastbytes+rem,buf,nread);
             }
-            if (memcmp(lastbytes,eofmark,CONFIG_RUN_ID_SIZE) == 0)
+            if (MC_MEMCMP(lastbytes,eofmark,CONFIG_RUN_ID_SIZE) == 0)
                 eof_reached = 1;
         }
 
@@ -2478,7 +2479,7 @@ void readSyncBulkPayload(connection *conn) {
              * It is enabled only on SWAPDB diskless replication when master replication ID hasn't changed,
              * because in that state the old content of the db represents a different point in time of the same
              * data set we're currently receiving from the master. */
-            if (memcmp(server.replid, server.master_replid, CONFIG_RUN_ID_SIZE) == 0) {
+            if (MC_MEMCMP(server.replid, server.master_replid, CONFIG_RUN_ID_SIZE) == 0) {
                 asyncLoading = 1;
             }
         }
@@ -2529,7 +2530,7 @@ void readSyncBulkPayload(connection *conn) {
         } else if (usemark) {
             /* Verify the end mark is correct. */
             if (!rioRead(&rdb, buf, CONFIG_RUN_ID_SIZE) ||
-                memcmp(buf, eofmark, CONFIG_RUN_ID_SIZE) != 0)
+                MC_MEMCMP(buf, eofmark, CONFIG_RUN_ID_SIZE) != 0)
             {
                 serverLog(LL_WARNING, "Replication stream EOF marker is broken");
                 loadingFailed = 1;
@@ -2689,7 +2690,7 @@ void readSyncBulkPayload(connection *conn) {
     /* After a full resynchronization we use the replication ID and
      * offset of the master. The secondary ID / offset are cleared since
      * we are starting a new history. */
-    memcpy(server.replid,server.master->replid,sizeof(server.replid));
+    MC_MEMCPY(server.replid,server.master->replid,sizeof(server.replid));
     server.master_repl_offset = server.master->reploff;
     clearReplicationId2();
 
@@ -2898,7 +2899,7 @@ int slaveTryPartialResynchronization(connection *conn, int read_reply) {
         } else {
             serverLog(LL_NOTICE,"Partial resynchronization not possible (no cached master)");
             psync_replid = "?";
-            memcpy(psync_offset,"-1",3);
+            MC_MEMCPY(psync_offset,"-1",3);
         }
 
         /* Issue the PSYNC command, if this is a master with a failover in
@@ -2955,9 +2956,9 @@ int slaveTryPartialResynchronization(connection *conn, int read_reply) {
              * reply means that the master supports PSYNC, but the reply
              * format seems wrong. To stay safe we blank the master
              * replid to make sure next PSYNCs will fail. */
-            memset(server.master_replid,0,CONFIG_RUN_ID_SIZE+1);
+            MC_MEMSET(server.master_replid,0,CONFIG_RUN_ID_SIZE+1);
         } else {
-            memcpy(server.master_replid, replid, offset-replid-1);
+            MC_MEMCPY(server.master_replid, replid, offset-replid-1);
             server.master_replid[CONFIG_RUN_ID_SIZE] = '\0';
             server.master_initial_offset = strtoll(offset,NULL,10);
             serverLog(LL_NOTICE,"Full resync from master: %s:%lld",
@@ -3003,7 +3004,7 @@ int slaveTryPartialResynchronization(connection *conn, int read_reply) {
         while(end[0] != '\r' && end[0] != '\n' && end[0] != '\0') end++;
         if (end-start == CONFIG_RUN_ID_SIZE) {
             char new[CONFIG_RUN_ID_SIZE+1];
-            memcpy(new,start,CONFIG_RUN_ID_SIZE);
+            MC_MEMCPY(new,start,CONFIG_RUN_ID_SIZE);
             new[CONFIG_RUN_ID_SIZE] = '\0';
 
             if (strcmp(new,server.cached_master->replid)) {
@@ -3011,14 +3012,14 @@ int slaveTryPartialResynchronization(connection *conn, int read_reply) {
                 serverLog(LL_NOTICE,"Master replication ID changed to %s",new);
 
                 /* Set the old ID as our ID2, up to the current offset+1. */
-                memcpy(server.replid2,server.cached_master->replid,
+                MC_MEMCPY(server.replid2,server.cached_master->replid,
                     sizeof(server.replid2));
                 server.second_replid_offset = server.master_repl_offset+1;
 
                 /* Update the cached master ID and our own primary ID to the
                  * new one. */
-                memcpy(server.replid,new,sizeof(server.replid));
-                memcpy(server.cached_master->replid,new,sizeof(server.replid));
+                MC_MEMCPY(server.replid,new,sizeof(server.replid));
+                MC_MEMCPY(server.cached_master->replid,new,sizeof(server.replid));
 
                 /* Disconnect all the sub-slaves: they need to be notified. */
                 disconnectSlaves();
@@ -3876,7 +3877,7 @@ static int rdbChannelHandleFullresyncReply(connection *conn, sds *err) {
         serverLog(LL_WARNING, "Received unexpected psync reply: %s", *err);
         return C_ERR;
     }
-    memcpy(server.master_replid, replid, offset-replid-1);
+    MC_MEMCPY(server.master_replid, replid, offset-replid-1);
     server.master_replid[CONFIG_RUN_ID_SIZE] = '\0';
     server.master_initial_offset = strtoll(offset,NULL,10);
 
@@ -4585,7 +4586,7 @@ void replicationCacheMasterUsingMyself(void) {
     replicationCreateMasterClient(NULL,-1);
 
     /* Use our own ID / offset. */
-    memcpy(server.master->replid, server.replid, sizeof(server.replid));
+    MC_MEMCPY(server.master->replid, server.replid, sizeof(server.replid));
 
     /* Set as cached master. */
     unlinkClient(server.master);
