@@ -35,6 +35,7 @@
  */
 
 #include "lzfP.h"
+#include "rvv.h"
 
 #define HSIZE (1 << (HLOG))
 
@@ -189,36 +190,54 @@ lzf_compress (const void *const in_data, size_t in_len,
           op [- lit - 1] = lit - 1; /* stop run */
           op -= !lit; /* undo run if length is zero */
 
-          for (;;)
+          /* Extend the match. Bytes at offsets 0,1,2 are already known to
+           * match (the 2-byte literal compare above plus ref[2]==ip[2]).
+           *
+           * For maxlen > 18 the first-mismatch scan is done VLEN bytes at a
+           * time with rvv_mismatch, which yields a `len` identical to the
+           * scalar loop below (verified by fuzzing), so the compressed output
+           * is bit-for-bit the same as upstream LZF. For maxlen <= 18 we keep
+           * the exact upstream scalar loop: its 16-way unrolled compare checks
+           * fixed offsets 3..18 regardless of maxlen and may legitimately
+           * overshoot maxlen by 1-2 bytes at the very end of the input;
+           * reproducing that quirk here keeps the output byte-identical.
+           * The tail case is tiny and rare, so it costs nothing.
+           * (S2603 RVV: RDB/AOF compression.) */
+          if (expect_true (maxlen > 18))
+            len = 3 + (unsigned int) rvv_mismatch (ref + 3, ip + 3, maxlen - 3);
+          else
             {
-              if (expect_true (maxlen > 16))
+              for (;;)
                 {
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
+                  if (expect_true (maxlen > 16))
+                    {
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
 
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
 
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
 
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                      len++; if (ref [len] != ip [len]) break;
+                    }
+
+                  do
+                    len++;
+                  while (len < maxlen && ref[len] == ip[len]);
+
+                  break;
                 }
-
-              do
-                len++;
-              while (len < maxlen && ref[len] == ip[len]);
-
-              break;
             }
 
           len -= 2; /* len is now #octets - 1 */

@@ -12,6 +12,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"      /* S2603 RVV: MC_* dispatch (string object compare) */
 #include "functions.h"
 #include "intset.h"  /* Compact integer set structure */
 #include "cluster_asm.h"
@@ -1060,7 +1061,7 @@ int compareStringObjectsWithFlags(const robj *a, const robj *b, int flags) {
         int cmp;
 
         minlen = (alen < blen) ? alen : blen;
-        cmp = memcmp(astr,bstr,minlen);
+        cmp = MC_MEMCMP(astr,bstr,minlen);   /* S2603 RVV: string object compare */
         if (cmp == 0) return alen-blen;
         return cmp;
     }

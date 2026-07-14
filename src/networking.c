@@ -13,6 +13,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"      /* S2603 RVV: MC_* dispatch (reply payload copy) */
 #include "atomicvar.h"
 #include "cluster.h"
 #include "cluster_slot_stats.h"
@@ -78,7 +79,7 @@ size_t getStringObjectLen(robj *o) {
 void *dupClientReplyValue(void *o) {
     clientReplyBlock *old = o;
     clientReplyBlock *buf = zmalloc(sizeof(clientReplyBlock) + old->size);
-    memcpy(buf, o, sizeof(clientReplyBlock) + old->size);
+    MC_MEMCPY(buf, o, sizeof(clientReplyBlock) + old->size);   /* S2603 RVV: reply block grow */
     return buf;
 }
 
@@ -375,7 +376,7 @@ static int tryAddPayload(client *c, char *buf, size_t *used, size_t size, uint8_
     payloadHeader *header = (payloadHeader *)(buf + *used);
     header->payload_type = type;
     header->payload_len = len;
-    memcpy((char *)header + sizeof(payloadHeader), payload, len);
+    MC_MEMCPY((char *)header + sizeof(payloadHeader), payload, len);
     *used += sizeof(payloadHeader) + len;
 
     /* Track referenced reply bytes for copy avoidance. */
@@ -414,7 +415,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
             size_t avail = tail->size - tail->used;
             size_t copy = avail >= len ? len : avail;
             if (copy > 0) {
-                memcpy(tail->buf + tail->used, payload, copy);
+                MC_MEMCPY(tail->buf + tail->used, payload, copy);   /* S2603 RVV: large reply payloads */
                 tail->used += copy;
                 payload += copy;
                 len -= copy;
@@ -438,7 +439,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
             serverAssert(tryAddPayload(c, tail->buf, &tail->used, tail->size, payload_type, (void *)payload, len));
         } else {
             tail->used = len;
-            memcpy(tail->buf, payload, len);
+            MC_MEMCPY(tail->buf, payload, len);   /* S2603 RVV: large reply payloads */
         }
         listAddNodeTail(reply_list, tail);
         c->reply_bytes += tail->size;
@@ -471,7 +472,7 @@ static size_t _addReplyPayloadToBuffer(client *c, const void *payload, size_t le
             return 0;
         reply_len = len;
     } else {
-        memcpy(c->buf + c->bufpos, payload, reply_len);
+        MC_MEMCPY(c->buf + c->bufpos, payload, reply_len);   /* S2603 RVV: large reply payloads */
         c->bufpos+=reply_len;
     }
 
@@ -677,7 +678,7 @@ void afterErrorReply(client *c, const char *s, size_t len, int flags) {
         if (s[0] != '-') {
             incrementErrorCount("ERR", 3);
         } else {
-            char *spaceloc = memchr(s, ' ', len < 32 ? len : 32);
+            char *spaceloc = MC_MEMCHR(s, ' ', len < 32 ? len : 32);
             if (spaceloc) {
                 const size_t errEndPos = (size_t)(spaceloc - s);
                 incrementErrorCount(s+1, errEndPos-1);
@@ -948,7 +949,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         size_t len_to_copy = prev->size - prev->used;
         if (len_to_copy > length)
             len_to_copy = length;
-        memcpy(prev->buf + prev->used, s, len_to_copy);
+        MC_MEMCPY(prev->buf + prev->used, s, len_to_copy);   /* S2603 RVV: reply copy */
         c->net_output_bytes_curr_cmd += len_to_copy;
         prev->used += len_to_copy;
         length -= len_to_copy;
@@ -964,8 +965,8 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         next->used < PROTO_REPLY_CHUNK_BYTES * 4 &&
         !next->buf_encoded)
     {
-        memmove(next->buf + length, next->buf, next->used);
-        memcpy(next->buf, s, length);
+        MC_MEMMOVE(next->buf + length, next->buf, next->used);   /* S2603 RVV: reply shift */
+        MC_MEMCPY(next->buf, s, length);   /* S2603 RVV: reply prepend */
         c->net_output_bytes_curr_cmd += length;
         next->used += length;
         listDelNode(c->reply,ln);
@@ -977,7 +978,7 @@ void setDeferredReply(client *c, void *node, const char *s, size_t length) {
         buf->size = usable_size - sizeof(clientReplyBlock);
         buf->used = length;
         buf->buf_encoded = 0;
-        memcpy(buf->buf, s, length);
+        MC_MEMCPY(buf->buf, s, length);   /* S2603 RVV: reply copy */
         c->net_output_bytes_curr_cmd += length;
         listNodeValue(ln) = buf;
         c->reply_bytes += buf->size;
@@ -3290,7 +3291,7 @@ static int processMultibulkBuffer(client *c, pendingCommand *pcmd) {
     while(c->multibulklen) {
         /* Read bulk length if unknown */
         if (c->bulklen == -1) {
-            newline = memchr(c->querybuf+c->qb_pos,'\r',sdslen(c->querybuf) - c->qb_pos);
+            newline = MC_MEMCHR(c->querybuf+c->qb_pos,'\r',sdslen(c->querybuf) - c->qb_pos);   /* S2603 RVV: RESP multibulk CRLF scan */
             if (newline == NULL) {
                 if (querybuf_len-c->qb_pos > PROTO_INLINE_MAX_SIZE) {
                     pcmd->read_error = CLIENT_READ_TOO_BIG_BUCK_COUNT_STRING;
@@ -5745,7 +5746,7 @@ static inline void reclaimPendingCommand(client *c, pendingCommand *pcmd) {
             /* Reset the pending command while preserving the argv array for shared pool reuse */
             robj **argv = pcmd->argv;
             int argv_len = pcmd->argv_len;
-            memset(pcmd, 0, sizeof(pendingCommand));
+            MC_MEMSET(pcmd, 0, sizeof(pendingCommand));
             pcmd->argv = argv;
             pcmd->argv_len = argv_len;
             pcmd->slot = INVALID_CLUSTER_SLOT;
@@ -5782,7 +5783,7 @@ free_command:
 }
 
 void initPendingCommand(pendingCommand *pcmd) {
-    memset(pcmd, 0, sizeof(pendingCommand));
+    MC_MEMSET(pcmd, 0, sizeof(pendingCommand));
     pcmd->slot = INVALID_CLUSTER_SLOT;
 }
 

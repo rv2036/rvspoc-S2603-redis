@@ -13,6 +13,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"
 #include "intset.h"  /* Compact integer set structure */
 
 /*-----------------------------------------------------------------------------
@@ -579,14 +580,14 @@ robj *setTypeDup(robj *o) {
         intset *is = o->ptr;
         size_t size = intsetBlobLen(is);
         intset *newis = zmalloc(size);
-        memcpy(newis,is,size);
+        MC_MEMCPY(newis,is,size);
         set = createObject(OBJ_SET, newis);
         set->encoding = OBJ_ENCODING_INTSET;
     } else if (o->encoding == OBJ_ENCODING_LISTPACK) {
         unsigned char *lp = o->ptr;
         size_t sz = lpBytes(lp);
         unsigned char *new_lp = zmalloc(sz);
-        memcpy(new_lp, lp, sz);
+        MC_MEMCPY(new_lp, lp, sz);
         set = createObject(OBJ_SET, new_lp);
         set->encoding = OBJ_ENCODING_LISTPACK;
     } else if (o->encoding == OBJ_ENCODING_HT) {

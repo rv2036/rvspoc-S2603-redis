@@ -13,6 +13,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"
 #include "vector.h"
 #include "cluster.h"
 #include "atomicvar.h"
@@ -436,7 +437,7 @@ kvobj *dbAddInternal(redisDb *db, robj *key, robj **valref, dictEntryLink *link,
         /* memcpy modules metadata to beginning of kvobj */
         if (keymeta->metabits & KEY_META_MASK_MODULES)
             /* Also trivial overwrite expire */
-            memcpy(kvobjGetAllocPtr(kv), 
+            MC_MEMCPY(kvobjGetAllocPtr(kv), 
                    keymeta->meta + KEY_META_ID_MAX - keymeta->numMeta, 
                    keymeta->numMeta * sizeof(uint64_t));
     }
@@ -543,7 +544,7 @@ kvobj *dbAddRDBLoad(redisDb *db, sds key, robj **valref, const KeyMetaSpec *keyM
 
         /* memcpy modules metadata to beginning of kvobj */
         if (keyMetaSpec->metabits & KEY_META_MASK_MODULES)
-            memcpy(kvobjGetAllocPtr(kv),
+            MC_MEMCPY(kvobjGetAllocPtr(kv),
                    keyMetaSpec->meta + KEY_META_ID_MAX - keyMetaSpec->numMeta,
                    keyMetaSpec->numMeta * sizeof(uint64_t));
     }
@@ -3135,7 +3136,7 @@ keyReference *getKeysPrepareResult(getKeysResult *result, int numkeys) {
             /* We are using a static buffer, copy its contents */
             result->keys = zmalloc(numkeys * sizeof(keyReference));
             if (result->numkeys)
-                memcpy(result->keys, result->keysbuf, result->numkeys * sizeof(keyReference));
+                MC_MEMCPY(result->keys, result->keysbuf, result->numkeys * sizeof(keyReference));
         }
         result->size = numkeys;
     }

@@ -15,6 +15,7 @@
  */
 
 #include "server.h"
+#include "rvv.h"
 
 #include <stdint.h>
 #include <math.h>
@@ -421,7 +422,7 @@ uint64_t MurmurHash64A (const void * key, size_t len, unsigned int seed) {
 
 #if (BYTE_ORDER == LITTLE_ENDIAN)
     #ifdef USE_ALIGNED_ACCESS
-        memcpy(&k,data,sizeof(uint64_t));
+        MC_MEMCPY(&k,data,sizeof(uint64_t));
     #else
         k = *((uint64_t*)data);
     #endif
@@ -879,9 +880,9 @@ int hllSparseSet(robj *o, long index, uint8_t count) {
     if (deltalen > 0 &&
         sdslen(o->ptr) + deltalen > server.hll_sparse_max_bytes) goto promote;
     serverAssert(sdslen(o->ptr) + deltalen <= sdsalloc(o->ptr));
-    if (deltalen && next) memmove(next+deltalen,next,end-next);
+    if (deltalen && next) MC_MEMMOVE(next+deltalen,next,end-next);
     sdsIncrLen(o->ptr,deltalen);
-    memcpy(p,seq,seqlen);
+    MC_MEMCPY(p,seq,seqlen);
     end += deltalen;
 
 updated:
@@ -909,7 +910,7 @@ updated:
                 int len = HLL_SPARSE_VAL_LEN(p)+HLL_SPARSE_VAL_LEN(p+1);
                 if (len <= HLL_SPARSE_VAL_MAX_LEN) {
                     HLL_SPARSE_VAL_SET(p+1,v1,len);
-                    memmove(p,p+1,end-p);
+                    MC_MEMMOVE(p,p+1,end-p);
                     sdsIncrLen(o->ptr,-1);
                     end--;
                     /* After a merge we reiterate without incrementing 'p'
@@ -1599,7 +1600,7 @@ robj *createHLLObject(void) {
     /* Create the actual object. */
     o = createObject(OBJ_STRING,s);
     hdr = o->ptr;
-    memcpy(hdr->magic,"HYLL",4);
+    MC_MEMCPY(hdr->magic,"HYLL",4);
     hdr->encoding = HLL_SPARSE;
     return o;
 }
@@ -1705,7 +1706,7 @@ void pfcountCommand(client *c) {
         int j;
 
         /* Compute an HLL with M[i] = MAX(M[i]_j). */
-        memset(max,0,sizeof(max));
+        MC_MEMSET(max,0,sizeof(max));
         hdr = (struct hllhdr*) max;
         hdr->encoding = HLL_RAW; /* Special internal-only encoding. */
         registers = max + HLL_HDR_SIZE;
@@ -1797,7 +1798,7 @@ void pfmergeCommand(client *c) {
     /* Compute an HLL with M[i] = MAX(M[i]_j).
      * We store the maximum into the max array of registers. We'll write
      * it to the target variable later. */
-    memset(max,0,sizeof(max));
+    MC_MEMSET(max,0,sizeof(max));
     for (j = 1; j < c->argc; j++) {
         /* Check type and size. */
         kvobj *o = lookupKeyRead(c->db, c->argv[j]);
@@ -1925,7 +1926,7 @@ void pfselftestCommand(client *c) {
      *
      * The test is performed with both dense and sparse HLLs at the same
      * time also verifying that the computed cardinality is the same. */
-    memset(hdr->registers,0,HLL_DENSE_SIZE-HLL_HDR_SIZE);
+    MC_MEMSET(hdr->registers,0,HLL_DENSE_SIZE-HLL_HDR_SIZE);
     o = createHLLObject();
     double relerr = 1.04/sqrt(HLL_REGISTERS);
     int64_t checkpoint = 1;

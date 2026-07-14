@@ -10,6 +10,7 @@
 
 #include "fast_float_strtod.h"
 #include "server.h"
+#include "rvv.h"
 #include "pqsort.h" /* Partial qsort for SORT+LIMIT */
 #include <math.h> /* isnan() */
 #include "cluster.h"
@@ -83,9 +84,9 @@ robj *lookupKeyByPattern(redisDb *db, robj *pattern, robj *subst) {
     postfixlen = sdslen(spat)-(prefixlen+1)-(fieldlen ? fieldlen+2 : 0);
     keyobj = createStringObject(NULL,prefixlen+sublen+postfixlen);
     k = keyobj->ptr;
-    memcpy(k,spat,prefixlen);
-    memcpy(k+prefixlen,ssub,sublen);
-    memcpy(k+prefixlen+sublen,p+1,postfixlen);
+    MC_MEMCPY(k,spat,prefixlen);
+    MC_MEMCPY(k+prefixlen,ssub,sublen);
+    MC_MEMCPY(k+prefixlen+sublen,p+1,postfixlen);
     decrRefCount(subst); /* Incremented by decodeObject() */
 
     /* Lookup substituted key */
