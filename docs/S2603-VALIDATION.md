@@ -51,18 +51,18 @@ docker compose -f .\docs\config\local-qemu\compose.yaml run --rm --no-deps -T qe
 
 #### 逐项结果记录
 
-结果表必须与源码提交绑定；`0` 为对应 `.exit` 文件中的成功退出码，`未归档` 不计入通过。当前可查的完整片段来自父提交 `1dc95056c850cf08eeed74fa8bba63807b9c3259`，因此本提交的 P1 修复需重新执行并替换记录：
+结果表与生产代码提交 `1c5c729821b3e270f40fb74e37cf2b2ad31b93c0` 绑定；`通过 (exit=0)` 表示对应原始记录成功，任何 `未归档` 都不计入通过。
 
 | 变体 | VLEN/CPU | protocol | bitops | hyperloglog | LZF 差分 |
 |---|---|---:|---:|---:|---:|
-| 标量 `rv64gc` | 128 | 0 | 0 | 0 | 未归档 |
-| RVV `rv64gcv` | 128 | 0 | 0 | 0 | 未归档 |
-| RVV `rv64gcv` | 256 | 0 | 0 | 未归档 | 未归档 |
-| RVV `rv64gcv` | 512 | 未归档 | 未归档 | 未归档 | 未归档 |
-| 回退 | `QEMU_CPU=rv64,v=false` | 未归档 | 未归档 | 未归档 | 未归档 |
-| ARM | `aarch64` QEMU user-mode | 未归档 | 未归档 | 未归档 | 未归档 |
+| 标量 `rv64gc` | 128 | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) |
+| RVV `rv64gcv` | 128 | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) |
+| RVV `rv64gcv` | 256 | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) |
+| RVV `rv64gcv` | 512 | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) |
+| 回退 | `QEMU_CPU=rv64,v=false` | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) |
+| ARM | `aarch64` QEMU user-mode | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) | 通过 (exit=0) |
 
-表格中的 `未归档` 必须在冻结 PR 前补齐；不得用“入口覆盖”或其他汇总语句替代单项退出码。
+ARM QEMU runner 显式跳过 `MEMORY USAGE - STRINGS`，原因是 user-mode 分配器低于上游内存下限；其余同广度回归和无 RVV 指令检查均为 `exit=0`。该环境例外单独记录，不折算为通过。
 
 Vector Sets 定向检查使用现有 `modules/vector-sets/tests`：`large_scale.py` 验证 Top-50 召回，`filter_int.py` 验证 FILTER/FILTER-EF，`persistence.py` 验证 DEBUG RELOAD 前后结果，`q8_similarity.py`、`q8_vectorization.py` 和 `bin_vectorization.py` 验证量化距离与边界。HNSW 候选队列容量保持 `HNSW_MAX_CANDIDATES=256`；`q8_scale` 是进程内缓存，不写入序列化布局，加载时由量化范围重建。
 
