@@ -6,9 +6,10 @@ param(
 
     [string]$RepositoryRoot,
 
-    [string]$ResultsRoot = 'D:\rvspoc\S2603-Redis-RVV\results',
+    [string]$ResultsRoot,
 
-    [string]$TclSource = 'D:\rvspoc\S2603-Redis-RVV\toolchains\tcl-8.6.16\tcl-core8.6.16-src.tar.gz'
+    [Parameter(Mandatory = $true)]
+    [string]$TclSource
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,7 +17,7 @@ if ([string]::IsNullOrWhiteSpace($RepositoryRoot)) {
     $RepositoryRoot = Join-Path $PSScriptRoot '../../..'
 }
 $RepositoryRoot = (Resolve-Path -LiteralPath $RepositoryRoot).Path
-$ResultsRoot = [System.IO.Path]::GetFullPath($ResultsRoot)
+$ResultsRoot = if ($ResultsRoot) { [System.IO.Path]::GetFullPath($ResultsRoot) } else { Join-Path $RepositoryRoot 'results' }
 $TclSource = (Resolve-Path -LiteralPath $TclSource).Path
 $ResultDir = Join-Path $ResultsRoot $RunId
 

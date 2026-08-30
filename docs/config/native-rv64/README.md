@@ -14,13 +14,15 @@ Windows 控制平面先生成源码包，再部署到目标机：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\prepare-native-case.ps1 `
-  -RunId <local-run-id> -RepositoryRoot <repo> -ResultsRoot <results>
+  -RunId <local-run-id> -RepositoryRoot <repo> -ResultsRoot <results> `
+  -TclSource <toolchains>\tcl-8.6.16\tcl-core8.6.16-src.tar.gz
 
 powershell -ExecutionPolicy Bypass -File .\deploy-native-case.ps1 `
   -RunId s2603-active -SourcePackage <results>\<local-run-id>\source.tar.gz `
   -Manifest <results>\<local-run-id>\manifest.env> `
   -TclSource <toolchains>\tcl-8.6.16\tcl-core8.6.16-src.tar.gz `
-  -ResultDir <results>\<local-run-id> -BenchmarkProfile basic
+  -ResultDir <results>\<local-run-id> -BenchmarkProfile basic `
+  -RemoteDriver <path-to-remote-driver>
 ```
 
 目标机运行器使用 `rv64gc` 构建通用对象，使用 `rv64gcv` 构建显式 RVV helper，并执行 target smoke、protocol、bitops、hyperloglog。性能轮记录 GET/SET QPS、P99、顺序和平台信息。

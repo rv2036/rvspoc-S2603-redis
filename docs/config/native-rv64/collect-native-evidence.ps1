@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ResultDir,
 
-    [string]$RemoteDriver = 'D:\reasch_project\migration_Emprical_Study\.codex\skills\use-native-riscv-environment\scripts\riscv-remote.ps1'
+    [Parameter(Mandatory = $true)]
+    [string]$RemoteDriver
 )
 
 $ErrorActionPreference = 'Stop'

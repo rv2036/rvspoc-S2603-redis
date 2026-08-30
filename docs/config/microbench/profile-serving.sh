@@ -6,7 +6,7 @@
 # user-space profile even on a contended board.
 set -u
 
-case_dir=/home/user/riscv-experiments/s2603-active
+case_dir=${S2603_REMOTE_CASE_DIR:-$HOME/riscv-experiments/s2603-active}
 out=${1:-"$case_dir/logs/micro-profile"}
 variant=${2:-scalar}
 scenario=${3:-base}
