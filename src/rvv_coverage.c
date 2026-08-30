@@ -2,6 +2,7 @@
 #include "rvv_coverage.h"
 #include "rvv_runtime.h"
 
+#include <string.h>
 #include <stdint.h>
 
 #define REDIS_RVV_COVERAGE_BUCKETS 6
@@ -38,6 +39,24 @@ static redisRvvCoverageCounter redisRvvCoverageCounters[REDIS_RVV_COVERAGE_PATH_
     {.name = "hnsw_bin"},
     {.name = "hnsw_normalize"},
 };
+
+/* ponytail: one coverage-only lock keeps INFO snapshots coherent; per-path
+ * locks would add overhead without improving the exported result. */
+static uint32_t redisRvvCoverageLock;
+
+static inline void redisRvvCoverageLockCounters(void) {
+    uint32_t expected;
+
+    do {
+        expected = 0;
+    } while (!__atomic_compare_exchange_n(&redisRvvCoverageLock, &expected, 1,
+                                          0, __ATOMIC_ACQUIRE,
+                                          __ATOMIC_RELAXED));
+}
+
+static inline void redisRvvCoverageUnlockCounters(void) {
+    __atomic_store_n(&redisRvvCoverageLock, 0, __ATOMIC_RELEASE);
+}
 
 static size_t redisRvvCoverageBucketForLen(size_t len) {
     if (len < 32) return 0;
@@ -91,6 +110,8 @@ void redisRvvCoverageRecord(redisRvvCoveragePath path, size_t len, int used_rvv)
     counter = &redisRvvCoverageCounters[path];
     bucket = redisRvvCoverageBucketForLen(len);
 
+    redisRvvCoverageLockCounters();
+
     redisRvvCoverageAdd(&counter->calls_total, 1);
     redisRvvCoverageAdd(&counter->bytes_total, (uint64_t)len);
     redisRvvCoverageAdd(&counter->bucket_calls[bucket], 1);
@@ -104,9 +125,12 @@ void redisRvvCoverageRecord(redisRvvCoveragePath path, size_t len, int used_rvv)
         redisRvvCoverageAdd(&counter->calls_scalar, 1);
         redisRvvCoverageAdd(&counter->bytes_scalar, (uint64_t)len);
     }
+
+    redisRvvCoverageUnlockCounters();
 }
 
 sds redisRvvCoverageAppendInfoSection(sds info) {
+    redisRvvCoverageCounter snapshot[REDIS_RVV_COVERAGE_PATH_COUNT];
     uint64_t total_calls = 0;
     uint64_t total_rvv_calls = 0;
     uint64_t total_scalar_calls = 0;
@@ -131,13 +155,17 @@ sds redisRvvCoverageAppendInfoSection(sds info) {
         runtime_vlen,
         REDIS_RVV_COVERAGE_PATH_COUNT);
 
+    redisRvvCoverageLockCounters();
+    memcpy(snapshot, redisRvvCoverageCounters, sizeof(snapshot));
+    redisRvvCoverageUnlockCounters();
+
     for (i = 0; i < REDIS_RVV_COVERAGE_PATH_COUNT; i++) {
-        total_calls += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].calls_total);
-        total_rvv_calls += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].calls_rvv);
-        total_scalar_calls += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].calls_scalar);
-        total_bytes += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].bytes_total);
-        total_rvv_bytes += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].bytes_rvv);
-        total_scalar_bytes += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].bytes_scalar);
+        total_calls += snapshot[i].calls_total;
+        total_rvv_calls += snapshot[i].calls_rvv;
+        total_scalar_calls += snapshot[i].calls_scalar;
+        total_bytes += snapshot[i].bytes_total;
+        total_rvv_bytes += snapshot[i].bytes_rvv;
+        total_scalar_bytes += snapshot[i].bytes_scalar;
     }
 
     info = sdscatprintf(info,
@@ -159,14 +187,14 @@ sds redisRvvCoverageAppendInfoSection(sds info) {
         redisRvvCoveragePercent(total_rvv_bytes, total_bytes));
 
     for (i = 0; i < REDIS_RVV_COVERAGE_PATH_COUNT; i++) {
-        redisRvvCoverageCounter *counter = &redisRvvCoverageCounters[i];
-        uint64_t calls_total = redisRvvCoverageLoad(&counter->calls_total);
-        uint64_t calls_rvv = redisRvvCoverageLoad(&counter->calls_rvv);
-        uint64_t calls_scalar = redisRvvCoverageLoad(&counter->calls_scalar);
-        uint64_t bytes_total = redisRvvCoverageLoad(&counter->bytes_total);
-        uint64_t bytes_rvv = redisRvvCoverageLoad(&counter->bytes_rvv);
-        uint64_t bytes_scalar = redisRvvCoverageLoad(&counter->bytes_scalar);
-        uint64_t max_len = redisRvvCoverageLoad(&counter->max_len);
+        redisRvvCoverageCounter *counter = &snapshot[i];
+        uint64_t calls_total = counter->calls_total;
+        uint64_t calls_rvv = counter->calls_rvv;
+        uint64_t calls_scalar = counter->calls_scalar;
+        uint64_t bytes_total = counter->bytes_total;
+        uint64_t bytes_rvv = counter->bytes_rvv;
+        uint64_t bytes_scalar = counter->bytes_scalar;
+        uint64_t max_len = counter->max_len;
 
         info = sdscatprintf(info,
             "s2603_%s_calls_total:%llu\r\n"

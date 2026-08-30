@@ -58,8 +58,22 @@ python docs/config/microbench/audit-s2603-function-coverage.py \
 
 静态路由率与运行时覆盖是两个指标：`INFO s2603` 提供 helper 计数，短输入或不满足门控时仍可合法回退到 libc/标量；运行时覆盖只按实际 workload 报告，不由静态百分比推算。
 
-- QEMU 正确性入口覆盖 VLEN 128/256/512、无 V 模式和 LZF 差分；QEMU 只用于语义/构建验证，不用于性能结论。
-- ARM 回归入口与本提交保持同一源码和测试范围，检查协议、位图、字符串、过期、键空间和 RDB，并验证 ARM 构建不包含 RVV 指令。
+### 可复核矩阵与退出码
+
+QEMU 只用于构建、语义和 VLEN 兼容性验证，不用于性能结论。下表按已归档原始结果填写：`0` 表示对应命令正常退出，`未归档` 不计入通过。已有完整归档记录的源码提交为 `1dc95056c850cf08eeed74fa8bba63807b9c3259`；它位于本提交的父提交，覆盖率/HNSW 修复后的同口径矩阵需要在本提交上重跑并替换下表记录。
+
+| 变体 | VLEN/CPU | protocol | bitops | hyperloglog | LZF 差分 |
+|---|---|---:|---:|---:|---:|
+| 标量 `rv64gc` | QEMU VLEN=128 | 0 | 0 | 0 | 未归档 |
+| RVV `rv64gcv` | QEMU VLEN=128 | 0 | 0 | 0 | 未归档 |
+| RVV `rv64gcv` | QEMU VLEN=256 | 0 | 0 | 未归档 | 未归档 |
+| RVV `rv64gcv` | QEMU VLEN=512 | 未归档 | 未归档 | 未归档 | 未归档 |
+| 标量/RVV 回退 | `QEMU_CPU=rv64,v=false` | 未归档 | 未归档 | 未归档 | 未归档 |
+| ARM `aarch64` | QEMU user-mode | 未归档 | 未归档 | 未归档 | 未归档 |
+
+本提交在发布前必须补齐所有 `未归档` 单元；不以“入口已覆盖”替代逐项退出码。ARM 同广度回归还需记录字符串、过期、键空间、RDB 和无 RVV 指令检查。原始失败输出与退出码单独保留。
+
+Vector Sets 行为检查沿用仓库现有测试：`large_scale.py`（Top-50 召回）、`filter_int.py`（FILTER/FILTER-EF）、`persistence.py`（DEBUG RELOAD 前后结果）、`q8_similarity.py`/`q8_vectorization.py`/`bin_vectorization.py`（量化距离与边界）。HNSW 候选队列仍固定为 `HNSW_MAX_CANDIDATES=256`；新增的 Q8 缩放值只在节点内缓存，序列化格式仍只保存原有 L2/量化范围，加载时重建缓存。
 
 ## 题目要求对照
 

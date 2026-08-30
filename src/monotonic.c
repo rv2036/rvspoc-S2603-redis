@@ -188,7 +188,7 @@ static void monotonicInit_riscv(void) {
         return;
     }
     snprintf(monotonic_info_string, sizeof(monotonic_info_string),
-            "RISC-V mtime %ld", mono_ticksPerMicrosecond);
+            "RISC-V mtime @ %ld ticks/us", mono_ticksPerMicrosecond);
     getMonotonicUs = getMonotonicUs_riscv;
 }
 #endif
@@ -232,13 +232,16 @@ const char * monotonicInit(void) {
     #endif
 
     if (getMonotonicUs == NULL) monotonicInit_posix();
+
     return monotonic_info_string;
 }
+
+const char *monotonicInfoString(void) {
+    return monotonic_info_string;
+}
+
 monotonic_clock_type monotonicGetType(void) {
     if (getMonotonicUs == getMonotonicUs_posix)
         return MONOTONIC_CLOCK_POSIX;
     return MONOTONIC_CLOCK_HW;
-}
-const char *monotonicInfoString(void) {
-    return monotonic_info_string;
 }

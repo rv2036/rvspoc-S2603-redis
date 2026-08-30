@@ -49,6 +49,23 @@ docker compose -f .\docs\config\local-qemu\compose.yaml run --rm --no-deps -T qe
 
 矩阵包含 VLEN 128/256/512、标量模式和 `v=false` 回退；目标单元为 protocol、bitops、hyperloglog，另含 LZF 压缩/解压逐字节差分。所有输出需记录编译器、QEMU CPU 参数和退出码。
 
+#### 逐项结果记录
+
+结果表必须与源码提交绑定；`0` 为对应 `.exit` 文件中的成功退出码，`未归档` 不计入通过。当前可查的完整片段来自父提交 `1dc95056c850cf08eeed74fa8bba63807b9c3259`，因此本提交的 P1 修复需重新执行并替换记录：
+
+| 变体 | VLEN/CPU | protocol | bitops | hyperloglog | LZF 差分 |
+|---|---|---:|---:|---:|---:|
+| 标量 `rv64gc` | 128 | 0 | 0 | 0 | 未归档 |
+| RVV `rv64gcv` | 128 | 0 | 0 | 0 | 未归档 |
+| RVV `rv64gcv` | 256 | 0 | 0 | 未归档 | 未归档 |
+| RVV `rv64gcv` | 512 | 未归档 | 未归档 | 未归档 | 未归档 |
+| 回退 | `QEMU_CPU=rv64,v=false` | 未归档 | 未归档 | 未归档 | 未归档 |
+| ARM | `aarch64` QEMU user-mode | 未归档 | 未归档 | 未归档 | 未归档 |
+
+表格中的 `未归档` 必须在冻结 PR 前补齐；不得用“入口覆盖”或其他汇总语句替代单项退出码。
+
+Vector Sets 定向检查使用现有 `modules/vector-sets/tests`：`large_scale.py` 验证 Top-50 召回，`filter_int.py` 验证 FILTER/FILTER-EF，`persistence.py` 验证 DEBUG RELOAD 前后结果，`q8_similarity.py`、`q8_vectorization.py` 和 `bin_vectorization.py` 验证量化距离与边界。HNSW 候选队列容量保持 `HNSW_MAX_CANDIDATES=256`；`q8_scale` 是进程内缓存，不写入序列化布局，加载时由量化范围重建。
+
 ### ARM
 
 从仓库根目录生成源码包，再把源码包和结果目录作为脚本参数传入 ARM
