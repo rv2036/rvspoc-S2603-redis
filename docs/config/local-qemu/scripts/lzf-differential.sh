@@ -9,7 +9,7 @@ rm -rf "$work_root"
 mkdir -p "$work_root"
 cp "$source_root/src/lzf.h" "$source_root/src/lzfP.h" "$source_root/src/lzf_c.c" "$source_root/src/lzf_d.c" \
    "$source_root/src/rvv_runtime.h" "$source_root/src/rvv_coverage.h" \
-   "$source_root/src/rvv_mem.h" "$work_root/"
+   "$source_root/src/rvv_mem.h" "$source_root/src/rvv_mem.c" "$work_root/"
 
 cat >"$work_root/lzf-differential.c" <<'EOF'
 #include <stdint.h>
@@ -116,5 +116,7 @@ riscv64-linux-gnu-gcc -O3 -march=rv64gc -mabi=lp64d -I. \
 riscv64-linux-gnu-gcc -O3 -march="$march" -mabi=lp64d -I. \
     -Dlzf_compress=lzf_compress_rvv -c lzf_c.c -o lzf_c_rvv.o
 riscv64-linux-gnu-gcc -O3 -march="$march" -mabi=lp64d -I. \
-    lzf-differential.c lzf_c_scalar.o lzf_c_rvv.o lzf_d.c -o lzf-differential
+    -c rvv_mem.c -o rvv_mem.o
+riscv64-linux-gnu-gcc -O3 -march="$march" -mabi=lp64d -I. \
+    lzf-differential.c lzf_c_scalar.o lzf_c_rvv.o lzf_d.c rvv_mem.o -o lzf-differential
 qemu-rvv ./lzf-differential

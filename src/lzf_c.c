@@ -63,7 +63,7 @@ static inline int lzfUseRvvMatch(size_t maxlen) {
   return maxlen >= minimum;
 }
 
-static inline __attribute__((noinline)) size_t lzfMatchLengthRvv(const u8 *ref, const u8 *ip, size_t maxlen) {
+static __attribute__((noinline)) size_t lzfMatchLengthRvv(const u8 *ref, const u8 *ip, size_t maxlen) {
   size_t matched = 3;
   size_t remaining = maxlen - matched;
   size_t vlen = redisRvvVlenBytes();
