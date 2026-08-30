@@ -4,3 +4,4 @@
 # Otherwise the file gets modified and gets the same timestamp as the .json
 # files. So the Makefile doesn't attempt to rebuild it before compiling.
 src/commands.c merge=binary
+*.sh text eol=lf

@@ -35,17 +35,33 @@ env S2603_RVV_OBJ_MARCH=1 make -C src -j"$(nproc)" \
 
 ### QEMU
 
-```sh
-./docs/config/local-qemu/scripts/run-required-check-suite.sh
-./docs/config/local-qemu/scripts/run-vfalse-matrix.sh
+从仓库根目录执行以下命令。包装器负责镜像、缓存和结果目录，容器内脚本
+显式接收源码根目录与本轮结果目录：
+
+```powershell
+$RunId = "qemu-required-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+powershell -ExecutionPolicy Bypass -File .\docs\config\local-qemu\scripts\run-required-checks.ps1 `
+  -RunId $RunId
+docker compose -f .\docs\config\local-qemu\compose.yaml run --rm --no-deps -T qemu-rvv `
+  /bin/sh /source/docs/config/local-qemu/scripts/run-vfalse-matrix.sh `
+  /source "/results/$RunId"
 ```
 
 矩阵包含 VLEN 128/256/512、标量模式和 `v=false` 回退；目标单元为 protocol、bitops、hyperloglog，另含 LZF 压缩/解压逐字节差分。所有输出需记录编译器、QEMU CPU 参数和退出码。
 
 ### ARM
 
+从仓库根目录生成源码包，再把源码包和结果目录作为脚本参数传入 ARM
+容器：
+
 ```sh
-./docs/config/arm-qemu/scripts/run-arm-cross-regression.sh
+SOURCE_PACKAGE="source-s2603.tar.gz"
+ARM_RUN_ID="arm-$(date +%Y%m%d-%H%M%S)"
+tar --exclude=.git --exclude=results --exclude="$SOURCE_PACKAGE" \
+  -czf "$SOURCE_PACKAGE" .
+docker compose -f docs/config/arm-qemu/compose.yaml run --rm --no-deps -T arm-cross \
+  /bin/sh /source/docs/config/arm-qemu/scripts/run-arm-cross-regression.sh \
+  "/source/$SOURCE_PACKAGE" "/results/$ARM_RUN_ID"
 ```
 
 检查协议、位图、字符串、过期、键空间、RDB 等同广度回归，并确认 ARM 二进制没有 RVV 指令。

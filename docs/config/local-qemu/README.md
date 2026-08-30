@@ -4,12 +4,20 @@
 
 ## 运行
 
+从仓库根目录执行。PowerShell 包装器会校验配置、按输入哈希复用或构建
+`s2603-redis-qemu:local`，并把完整证据写入 `results/<RUN_ID>/`：
+
 ```powershell
-docker compose build
-powershell -ExecutionPolicy Bypass -File .\scripts\run-required-checks.ps1 `
-  -RunId qemu-required-<id>
-./scripts/run-vfalse-matrix.sh
+$RunId = "qemu-required-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+powershell -ExecutionPolicy Bypass -File .\docs\config\local-qemu\scripts\run-required-checks.ps1 `
+  -RunId $RunId
+docker compose -f .\docs\config\local-qemu\compose.yaml run --rm --no-deps -T qemu-rvv `
+  /bin/sh /source/docs/config/local-qemu/scripts/run-vfalse-matrix.sh `
+  /source "/results/$RunId"
 ```
+
+第二条命令复用第一条命令生成的 `s2603-qemu-cache` 构建树，补充无 V 回退
+矩阵；不要直接省略脚本参数。
 
 默认矩阵包含标量和 RVV VLEN 128/256/512；无 V 检查使用 `QEMU_CPU=rv64,v=false`。LZF 额外执行压缩流逐字节差分和解压回读。
 

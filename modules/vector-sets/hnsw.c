@@ -1192,13 +1192,11 @@ static pqueue *search_layer_no_filter(
     const uint32_t epoch = ++index->current_epoch[slot];
 
     pqitem candidate_items[HNSW_MAX_CANDIDATES];
-    pqueue candidate_queue = {.items = candidate_items, .count = 0, .cap = ef};
-    pqueue *candidates = ef > 0 && ef <= HNSW_MAX_CANDIDATES ?
-        &candidate_queue : pq_new(ef);
+    pqueue candidate_queue = {.items = candidate_items, .count = 0,
+        .cap = HNSW_MAX_CANDIDATES};
+    pqueue *candidates = &candidate_queue;
     pqueue *results = pq_new(ef);
-    if (!candidates || !results) {
-        if (candidates && candidates != &candidate_queue) pq_free(candidates);
-        if (results) pq_free(results);
+    if (!results) {
         return NULL;
     }
 
@@ -1231,7 +1229,6 @@ static pqueue *search_layer_no_filter(
         }
     }
 
-    if (candidates != &candidate_queue) pq_free(candidates);
     return results;
 }
 
@@ -1260,14 +1257,11 @@ pqueue *search_layer_with_filter(
     pqueue candidate_queue = {
         .items = candidate_items,
         .count = 0,
-        .cap = ef,
+        .cap = HNSW_MAX_CANDIDATES,
     };
-    pqueue *candidates = ef > 0 && ef <= HNSW_MAX_CANDIDATES
-        ? &candidate_queue : pq_new(ef);
+    pqueue *candidates = &candidate_queue;
     pqueue *results = pq_new(ef);
-    if (!candidates || !results) {
-        if (candidates && candidates != &candidate_queue) pq_free(candidates);
-        if (results) pq_free(results);
+    if (!results) {
         return NULL;
     }
 
@@ -1323,7 +1317,6 @@ pqueue *search_layer_with_filter(
         }
     }
 
-    if (candidates != &candidate_queue) pq_free(candidates);
     return results;
 }
 

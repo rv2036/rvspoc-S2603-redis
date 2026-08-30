@@ -85,10 +85,25 @@ python docs/config/microbench/audit-s2603-function-coverage.py \
 
 ## 复现入口
 
+```powershell
+# 以下命令从仓库根目录执行；包装器会构建/复用独立镜像并归档结果
+$RunId = "qemu-required-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+powershell -ExecutionPolicy Bypass -File .\docs\config\local-qemu\scripts\run-required-checks.ps1 `
+  -RunId $RunId
+docker compose -f .\docs\config\local-qemu\compose.yaml run --rm --no-deps -T qemu-rvv `
+  /bin/sh /source/docs/config/local-qemu/scripts/run-vfalse-matrix.sh `
+  /source "/results/$RunId"
+```
+
 ```sh
-# QEMU：构建独立镜像后运行 VLEN 128/256/512 正确性矩阵
-./docs/config/local-qemu/scripts/run-required-check-suite.sh
-./docs/config/local-qemu/scripts/run-vfalse-matrix.sh
+# ARM：源码包和结果目录都显式传入容器脚本
+SourcePackage="source-s2603.tar.gz"
+ArmRunId="arm-$(date +%Y%m%d-%H%M%S)"
+tar --exclude=.git --exclude=results --exclude="$SourcePackage" \
+  -czf "$SourcePackage" .
+docker compose -f docs/config/arm-qemu/compose.yaml run --rm --no-deps -T arm-cross \
+  /bin/sh /source/docs/config/arm-qemu/scripts/run-arm-cross-regression.sh \
+  "/source/$SourcePackage" "/results/$ArmRunId"
 
 # 原生 RV64：准备源码包并在目标机运行标量/RVV 对照
 # prepare-native-case.ps1 生成 source.tar.gz 和 manifest.env；

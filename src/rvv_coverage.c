@@ -53,8 +53,23 @@ static double redisRvvCoveragePercent(uint64_t numerator, uint64_t denominator) 
     return ((double)numerator * 100.0) / (double)denominator;
 }
 
+static inline uint64_t redisRvvCoverageLoad(const uint64_t *value) {
+    return __atomic_load_n(value, __ATOMIC_RELAXED);
+}
+
+static inline void redisRvvCoverageAdd(uint64_t *value, uint64_t amount) {
+    __atomic_fetch_add(value, amount, __ATOMIC_RELAXED);
+}
+
+static inline void redisRvvCoverageMax(uint64_t *value, uint64_t candidate) {
+    uint64_t current = redisRvvCoverageLoad(value);
+    while (current < candidate &&
+           !__atomic_compare_exchange_n(value, &current, candidate, 0,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
 static sds redisRvvCoverageAppendBuckets(sds info, const char *name,
-        const char *suffix, uint64_t buckets[REDIS_RVV_COVERAGE_BUCKETS]) {
+        const char *suffix, const uint64_t buckets[REDIS_RVV_COVERAGE_BUCKETS]) {
     int i;
 
     info = sdscatprintf(info, "s2603_%s_%s:", name, suffix);
@@ -62,7 +77,7 @@ static sds redisRvvCoverageAppendBuckets(sds info, const char *name,
         info = sdscatprintf(info, "%s%s=%llu",
             (i == 0) ? "" : ",",
             redisRvvCoverageBucketLabels[i],
-            (unsigned long long)buckets[i]);
+            (unsigned long long)redisRvvCoverageLoad(&buckets[i]));
     }
     return sdscat(info, "\r\n");
 }
@@ -76,26 +91,28 @@ void redisRvvCoverageRecord(redisRvvCoveragePath path, size_t len, int used_rvv)
     counter = &redisRvvCoverageCounters[path];
     bucket = redisRvvCoverageBucketForLen(len);
 
-    counter->calls_total++;
-    counter->bytes_total += len;
-    counter->bucket_calls[bucket]++;
-    if (len > counter->max_len) counter->max_len = len;
+    redisRvvCoverageAdd(&counter->calls_total, 1);
+    redisRvvCoverageAdd(&counter->bytes_total, (uint64_t)len);
+    redisRvvCoverageAdd(&counter->bucket_calls[bucket], 1);
+    redisRvvCoverageMax(&counter->max_len, (uint64_t)len);
 
     if (used_rvv) {
-        counter->calls_rvv++;
-        counter->bytes_rvv += len;
-        counter->bucket_rvv_calls[bucket]++;
+        redisRvvCoverageAdd(&counter->calls_rvv, 1);
+        redisRvvCoverageAdd(&counter->bytes_rvv, (uint64_t)len);
+        redisRvvCoverageAdd(&counter->bucket_rvv_calls[bucket], 1);
     } else {
-        counter->calls_scalar++;
-        counter->bytes_scalar += len;
+        redisRvvCoverageAdd(&counter->calls_scalar, 1);
+        redisRvvCoverageAdd(&counter->bytes_scalar, (uint64_t)len);
     }
 }
 
 sds redisRvvCoverageAppendInfoSection(sds info) {
     uint64_t total_calls = 0;
     uint64_t total_rvv_calls = 0;
+    uint64_t total_scalar_calls = 0;
     uint64_t total_bytes = 0;
     uint64_t total_rvv_bytes = 0;
+    uint64_t total_scalar_bytes = 0;
     size_t runtime_vlen = redisRvvVlenBytes();
     int runtime_rvv = redisRvvAvailable();
     int i;
@@ -115,10 +132,12 @@ sds redisRvvCoverageAppendInfoSection(sds info) {
         REDIS_RVV_COVERAGE_PATH_COUNT);
 
     for (i = 0; i < REDIS_RVV_COVERAGE_PATH_COUNT; i++) {
-        total_calls += redisRvvCoverageCounters[i].calls_total;
-        total_rvv_calls += redisRvvCoverageCounters[i].calls_rvv;
-        total_bytes += redisRvvCoverageCounters[i].bytes_total;
-        total_rvv_bytes += redisRvvCoverageCounters[i].bytes_rvv;
+        total_calls += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].calls_total);
+        total_rvv_calls += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].calls_rvv);
+        total_scalar_calls += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].calls_scalar);
+        total_bytes += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].bytes_total);
+        total_rvv_bytes += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].bytes_rvv);
+        total_scalar_bytes += redisRvvCoverageLoad(&redisRvvCoverageCounters[i].bytes_scalar);
     }
 
     info = sdscatprintf(info,
@@ -132,15 +151,22 @@ sds redisRvvCoverageAppendInfoSection(sds info) {
         "s2603_total_byte_ratio:%.2f\r\n",
         (unsigned long long)total_calls,
         (unsigned long long)total_rvv_calls,
-        (unsigned long long)(total_calls - total_rvv_calls),
+        (unsigned long long)total_scalar_calls,
         redisRvvCoveragePercent(total_rvv_calls, total_calls),
         (unsigned long long)total_bytes,
         (unsigned long long)total_rvv_bytes,
-        (unsigned long long)(total_bytes - total_rvv_bytes),
+        (unsigned long long)total_scalar_bytes,
         redisRvvCoveragePercent(total_rvv_bytes, total_bytes));
 
     for (i = 0; i < REDIS_RVV_COVERAGE_PATH_COUNT; i++) {
         redisRvvCoverageCounter *counter = &redisRvvCoverageCounters[i];
+        uint64_t calls_total = redisRvvCoverageLoad(&counter->calls_total);
+        uint64_t calls_rvv = redisRvvCoverageLoad(&counter->calls_rvv);
+        uint64_t calls_scalar = redisRvvCoverageLoad(&counter->calls_scalar);
+        uint64_t bytes_total = redisRvvCoverageLoad(&counter->bytes_total);
+        uint64_t bytes_rvv = redisRvvCoverageLoad(&counter->bytes_rvv);
+        uint64_t bytes_scalar = redisRvvCoverageLoad(&counter->bytes_scalar);
+        uint64_t max_len = redisRvvCoverageLoad(&counter->max_len);
 
         info = sdscatprintf(info,
             "s2603_%s_calls_total:%llu\r\n"
@@ -152,15 +178,15 @@ sds redisRvvCoverageAppendInfoSection(sds info) {
             "s2603_%s_bytes_scalar:%llu\r\n"
             "s2603_%s_byte_ratio:%.2f\r\n"
             "s2603_%s_max_len:%llu\r\n",
-            counter->name, (unsigned long long)counter->calls_total,
-            counter->name, (unsigned long long)counter->calls_rvv,
-            counter->name, (unsigned long long)counter->calls_scalar,
-            counter->name, redisRvvCoveragePercent(counter->calls_rvv, counter->calls_total),
-            counter->name, (unsigned long long)counter->bytes_total,
-            counter->name, (unsigned long long)counter->bytes_rvv,
-            counter->name, (unsigned long long)counter->bytes_scalar,
-            counter->name, redisRvvCoveragePercent(counter->bytes_rvv, counter->bytes_total),
-            counter->name, (unsigned long long)counter->max_len);
+            counter->name, (unsigned long long)calls_total,
+            counter->name, (unsigned long long)calls_rvv,
+            counter->name, (unsigned long long)calls_scalar,
+            counter->name, redisRvvCoveragePercent(calls_rvv, calls_total),
+            counter->name, (unsigned long long)bytes_total,
+            counter->name, (unsigned long long)bytes_rvv,
+            counter->name, (unsigned long long)bytes_scalar,
+            counter->name, redisRvvCoveragePercent(bytes_rvv, bytes_total),
+            counter->name, (unsigned long long)max_len);
         info = redisRvvCoverageAppendBuckets(info, counter->name, "len_buckets", counter->bucket_calls);
         info = redisRvvCoverageAppendBuckets(info, counter->name, "rvv_len_buckets", counter->bucket_rvv_calls);
     }
