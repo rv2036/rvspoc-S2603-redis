@@ -280,6 +280,36 @@ kvobj *lookupKey(redisDb *db, robj *key, int flags, dictEntryLink *link) {
 
     kvobj *val = dbFindByLink(db, key->ptr, link);
 
+    /* A write lookup on a standalone primary never needs expiration work for
+     * a key without the expire metadata bit. */
+    if (likely(flags == LOOKUP_WRITE &&
+               (!val || !(val->metabits & KEY_META_MASK_EXPIRE)) &&
+               !server.cluster_enabled && !server.masterhost &&
+               server.child_pid == -1 &&
+               server.in_fork_child == CHILD_TYPE_NONE &&
+               !(server.maxmemory_policy & (MAXMEMORY_FLAG_LFU | MAXMEMORY_FLAG_LRM)) &&
+               !(server.current_client &&
+                 (server.current_client->flags & CLIENT_NO_TOUCH)))) {
+        if (val) val->lru = LRU_CLOCK();
+        return val;
+    }
+
+    /* A non-expiring read on a standalone primary needs no trim/expiry
+     * machinery. Keep the hit accounting and LRU touch, but skip the full
+     * expiration state machine. */
+    if (likely(val && flags == LOOKUP_NONE &&
+               !(val->metabits & KEY_META_MASK_EXPIRE) &&
+               !server.cluster_enabled && !server.masterhost &&
+               server.child_pid == -1 &&
+               server.in_fork_child == CHILD_TYPE_NONE &&
+               !(server.maxmemory_policy & (MAXMEMORY_FLAG_LFU | MAXMEMORY_FLAG_LRM)) &&
+               !(server.current_client &&
+                 (server.current_client->flags & CLIENT_NO_TOUCH)))) {
+        val->lru = LRU_CLOCK();
+        server.stat_keyspace_hits++;
+        return val;
+    }
+
     if (val) {
         /* Forcing deletion of expired keys on a replica makes the replica
          * inconsistent with the master. We forbid it on readonly replicas, but
@@ -383,13 +413,13 @@ kvobj *lookupKeyWriteWithLink(redisDb *db, robj *key, dictEntryLink *link) {
 
 kvobj *lookupKeyReadOrReply(client *c, robj *key, robj *reply) {
     kvobj *kv = lookupKeyRead(c->db, key);
-    if (!kv) addReplyOrErrorObject(c, reply);
+    if (unlikely(!kv)) addReplyOrErrorObject(c, reply);
     return kv;
 }
 
 kvobj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
     kvobj *kv = lookupKeyWrite(c->db, key);
-    if (!kv) addReplyOrErrorObject(c, reply);
+    if (unlikely(!kv)) addReplyOrErrorObject(c, reply);
     return kv;
 }
 
@@ -416,7 +446,7 @@ kvobj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
 kvobj *dbAddInternal(redisDb *db, robj *key, robj **valref, dictEntryLink *link, 
                      const KeyMetaSpec *keymeta) 
 {
-    int slot = getKeySlot(key->ptr);
+    int slot = likely(!server.cluster_enabled) ? 0 : getKeySlot(key->ptr);
     dictEntryLink tmp = NULL;
     if (link == NULL) link = &tmp;
     robj *val = *valref;
@@ -436,7 +466,7 @@ kvobj *dbAddInternal(redisDb *db, robj *key, robj **valref, dictEntryLink *link,
         /* memcpy modules metadata to beginning of kvobj */
         if (keymeta->metabits & KEY_META_MASK_MODULES)
             /* Also trivial overwrite expire */
-            memcpy(kvobjGetAllocPtr(kv), 
+            S2603_MEMCPY(kvobjGetAllocPtr(kv),
                    keymeta->meta + KEY_META_ID_MAX - keymeta->numMeta, 
                    keymeta->numMeta * sizeof(uint64_t));
     }
@@ -468,12 +498,12 @@ kvobj *dbAddByLink(redisDb *db, robj *key, robj **valref, dictEntryLink *link) {
  * and always calculates CRC hash.
  * This is useful when slot needs to be calculated for a key that user didn't request for, such as in case of eviction. */
 int calculateKeySlot(sds key) {
-    return server.cluster_enabled ? keyHashSlot(key, (int) sdslen(key)) : 0;
+    return unlikely(server.cluster_enabled) ? keyHashSlot(key, (int) sdslen(key)) : 0;
 }
 
 /* Return slot-specific dictionary for key based on key's hash slot when cluster mode is enabled, else 0.*/
 int getKeySlot(sds key) {
-    if (!server.cluster_enabled) return 0;
+    if (likely(!server.cluster_enabled)) return 0;
     /* This is performance optimization that uses pre-set slot id from the current command,
      * in order to avoid calculation of the key hash.
      *
@@ -543,7 +573,7 @@ kvobj *dbAddRDBLoad(redisDb *db, sds key, robj **valref, const KeyMetaSpec *keyM
 
         /* memcpy modules metadata to beginning of kvobj */
         if (keyMetaSpec->metabits & KEY_META_MASK_MODULES)
-            memcpy(kvobjGetAllocPtr(kv),
+            S2603_MEMCPY(kvobjGetAllocPtr(kv),
                    keyMetaSpec->meta + KEY_META_ID_MAX - keyMetaSpec->numMeta,
                    keyMetaSpec->numMeta * sizeof(uint64_t));
     }
@@ -576,7 +606,7 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
                        int overwrite, int updateKeySizes, int keepTTL) {
     int freeModuleMeta = 0;
     robj *val = *valref;
-    int slot = getKeySlot(key->ptr);
+    int slot = likely(!server.cluster_enabled) ? 0 : getKeySlot(key->ptr);
     size_t oldsize = 0;
     if (!link) {
         link = kvstoreDictFindLink(db->keys, slot, key->ptr, NULL);
@@ -590,13 +620,14 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
 
     /* if hash with HFEs, take care to remove from global HFE DS before attempting
      * to manipulate and maybe free kvOld object */
-    if (old->type == OBJ_HASH)
+    if (unlikely(old->type == OBJ_HASH))
         estoreRemove(db->subexpires, slot, old);
 
-    if (old->type == OBJ_STREAM)
+    if (unlikely(old->type == OBJ_STREAM))
         streamKeyRemoved(db, key, old);
 
-    long long oldExpire = getExpire(db, key->ptr, old);
+    long long oldExpire = (old->metabits & KEY_META_MASK_EXPIRE) ?
+        getExpire(db, key->ptr, old) : -1;
 
     /* All metadata will be kept if not `overwrite` for the new object  */
     uint32_t newKeyMetaBits = old->metabits;
@@ -630,7 +661,27 @@ static void dbSetValue(redisDb *db, robj *key, robj **valref, dictEntryLink link
     if (server.memory_tracking_enabled)
         oldsize = kvobjAllocSize(old);
 
-    if ((old->refcount == 1 && old->encoding != OBJ_ENCODING_EMBSTR) &&
+    if (old->refcount == 1 && old->type == OBJ_STRING &&
+        old->encoding == OBJ_ENCODING_EMBSTR && old->metabits == 0 &&
+        val->refcount == 1 && !val->iskvobj && val->type == OBJ_STRING &&
+        val->encoding == OBJ_ENCODING_EMBSTR &&
+        sdslen(old->ptr) + sdsavail(old->ptr) >= sdslen(val->ptr)) {
+        size_t len = sdslen(val->ptr);
+        S2603_MEMCPY(old->ptr, val->ptr, len);
+        ((char *)old->ptr)[len] = '\0';
+        sdssetlen(old->ptr, len);
+        kvNew = old;
+        old = val;
+    } else if (val->type == OBJ_STRING && val->encoding == OBJ_ENCODING_INT &&
+        !val->iskvobj && old->refcount == 1 && old->type == OBJ_STRING &&
+        old->metabits == 0 && !freeModuleMeta) {
+        if (old->encoding == OBJ_ENCODING_RAW)
+            sdsfree(old->ptr);
+        old->encoding = OBJ_ENCODING_INT;
+        old->ptr = val->ptr;
+        kvNew = old;
+        old = val;
+    } else if ((old->refcount == 1 && old->encoding != OBJ_ENCODING_EMBSTR) &&
         (val->refcount == 1 && val->encoding != OBJ_ENCODING_EMBSTR) && (!freeModuleMeta))
     {
         /* Keep old object in the database. Just swap it's ptr, type and
@@ -1163,10 +1214,11 @@ long long dbTotalServerKeyCount(void) {
  * - signal: if true, trigger WATCH and client-side tracking invalidation
  */
 void keyModified(client *c, redisDb *db, robj *key, robj *val, int signal) {
-    if (val) updateLRM(val);
+    if (val && unlikely(server.maxmemory_policy & MAXMEMORY_FLAG_LRM))
+        updateLRM(val);
     if (signal) {
-        touchWatchedKey(db,key);
-        trackingInvalidateKey(c,key,1);
+        if (unlikely(server.watching_clients)) touchWatchedKey(db,key);
+        if (unlikely(server.tracking_clients)) trackingInvalidateKey(c,key,1);
     }
 }
 
@@ -3060,17 +3112,22 @@ kvobj *dbFind(redisDb *db, sds key) {
  *         If set to NULL, then HT of dict not allocated yet.
  */
 kvobj *dbFindByLink(redisDb *db, sds key, dictEntryLink *plink) {
-    int slot = getKeySlot(key);
+    int slot = likely(!server.cluster_enabled) ? 0 : getKeySlot(key);
     dictEntryLink link, bucket;
+
+    /* Callers that do not request a link never need the insertion bucket. */
+    if (likely(plink == NULL)) {
+        link = kvstoreDictFindLink(db->keys, slot, key, NULL);
+        return link ? dictGetKV(*link) : NULL;
+    }
 
     link = kvstoreDictFindLink(db->keys, slot, key, &bucket);
     if (link == NULL) {
-        if (plink) *plink = bucket;
+        *plink = bucket;
         return NULL;
-    } else {
-        if (plink) *plink = link;
-        return dictGetKV(*link);
     }
+    *plink = link;
+    return dictGetKV(*link);
 }
 
 kvobj *dbFindExpires(redisDb *db, sds key) {
@@ -3135,7 +3192,7 @@ keyReference *getKeysPrepareResult(getKeysResult *result, int numkeys) {
             /* We are using a static buffer, copy its contents */
             result->keys = zmalloc(numkeys * sizeof(keyReference));
             if (result->numkeys)
-                memcpy(result->keys, result->keysbuf, result->numkeys * sizeof(keyReference));
+                S2603_MEMCPY(result->keys, result->keysbuf, result->numkeys * sizeof(keyReference));
         }
         result->size = numkeys;
     }
@@ -3291,9 +3348,14 @@ invalid_spec:
  * table, according to the command name in argv[0]. */
 int getKeysFromCommandWithSpecs(struct redisCommand *cmd, robj **argv, int argc, int search_flags, getKeysResult *result) {
     /* The command has at least one key-spec not marked as NOT_KEY */
-    int has_keyspec = (getAllKeySpecsFlags(cmd, 1) & CMD_KEY_NOT_KEY);
+    int has_keyspec = 0;
     /* The command has at least one key-spec marked as VARIABLE_FLAGS */
-    int has_varflags = (getAllKeySpecsFlags(cmd, 0) & CMD_KEY_VARIABLE_FLAGS);
+    int has_varflags = 0;
+    for (int j = 0; j < cmd->key_specs_num; j++) {
+        uint64_t flags = cmd->key_specs[j].flags;
+        has_keyspec |= !!(~flags & CMD_KEY_NOT_KEY);
+        has_varflags |= !!(flags & CMD_KEY_VARIABLE_FLAGS);
+    }
 
     /* We prefer key-specs if there are any, and their flags are reliable. */
     if (has_keyspec && !has_varflags) {
@@ -3410,6 +3472,15 @@ int getChannelsFromCommand(struct redisCommand *cmd, robj **argv, int argc, getK
 int extractKeysAndSlot(struct redisCommand *cmd, robj **argv, int argc,
                        getKeysResult *result, int *slot) {
     int num_keys = -1;
+
+    /* Standalone mode never needs channel-to-slot handling.  Keep key-spec
+     * extraction for ACL/key caching, but skip the channel table walk. */
+    if (likely(!server.cluster_enabled &&
+               !(cmd->flags & CMD_MODULE_GETCHANNELS))) {
+        *slot = INVALID_CLUSTER_SLOT;
+        return getKeysFromCommandWithSpecs(cmd, argv, argc,
+                                           GET_KEYSPEC_DEFAULT, result);
+    }
 
     if (!doesCommandHaveChannelsWithFlags(cmd, CMD_CHANNEL_PUBLISH | CMD_CHANNEL_SUBSCRIBE)) {
         num_keys = getKeysFromCommandWithSpecs(cmd, argv, argc, GET_KEYSPEC_DEFAULT, result);

@@ -33,6 +33,9 @@
 #include "estore.h"
 #include "chk.h"
 #include "fast_float_strtod.h"
+#ifdef REDIS_RVV_COVERAGE
+#include "rvv_coverage.h"
+#endif
 
 #include <time.h>
 #include <signal.h>
@@ -83,6 +86,13 @@ double R_Zero, R_PosInf, R_NegInf, R_Nan;
 
 /* Global vars */
 struct redisServer server; /* Server global state */
+
+static inline void durationAddSampleFast(DurationType type, monotime duration) {
+    durationStats *ds = &server.duration_stats[type];
+    ds->cnt++;
+    ds->sum += duration;
+    if (duration > ds->max) ds->max = duration;
+}
 
 /* Snapshot of server.stat_total_client_process_input_buff_events used in
  * beforeSleep() to detect event loop cycles where client input buffers
@@ -336,7 +346,7 @@ int dictSdsCompareKV(dictCmpCache *cache, const void *sdsKey1, const void *sdsKe
     size_t l1 = cache->data[0].sz;
     size_t l2 = sdslen((sds)sdsKey2);
     if (l1 != l2) return 0;
-    return memcmp(sdsKey1, sdsKey2, l1) == 0;
+    return S2603_MEMCMP(sdsKey1, sdsKey2, l1) == 0;
 }
 
 static void dictDestructorKV(dict *d, void *key) {
@@ -371,7 +381,7 @@ int dictSdsKeyCompare(dictCmpCache *cache, const void *key1,
     l1 = sdslen((sds)key1);
     l2 = sdslen((sds)key2);
     if (l1 != l2) return 0;
-    return memcmp(key1, key2, l1) == 0;
+    return S2603_MEMCMP(key1, key2, l1) == 0;
 }
 
 /* A case insensitive version used for the command lookup table and other
@@ -464,7 +474,7 @@ int dictCStrKeyCompare(dictCmpCache *cache, const void *key1, const void *key2) 
     l1 = strlen((char*)key1);
     l2 = strlen((char*)key2);
     if (l1 != l2) return 0;
-    return memcmp(key1, key2, l1) == 0;
+    return S2603_MEMCMP(key1, key2, l1) == 0;
 }
 
 /* Dict case insensitive compare function for null terminated string */
@@ -540,8 +550,8 @@ static int kvstoreCanFreeDict(kvstore *kvs, int didx) {
 
 static void kvstoreOnEmpty(kvstore *kvs) {
     kvstoreMetadata *meta = kvstoreGetMetadata(kvs);
-    memset(&meta->keysizes_hist, 0, sizeof(meta->keysizes_hist));
-    memset(&meta->allocsizes_hist, 0, sizeof(meta->allocsizes_hist));
+    S2603_MEMSET(&meta->keysizes_hist, 0, sizeof(meta->keysizes_hist));
+    S2603_MEMSET(&meta->allocsizes_hist, 0, sizeof(meta->allocsizes_hist));
 }
 
 static void kvstoreOnDictEmpty(kvstore *kvs, int didx) {
@@ -649,6 +659,7 @@ dictType dbDictType = {
     dictResizeAllowed,      /* allow to resize */
     .no_value = 1,          /* keys and values are unified (kvobj) */
     .keys_are_odd = 0,      /* simple kvobj (robj) struct */
+    .stored_key_is_kvobj = 1,
     .keyFromStoredKey = kvGetKey,    /* get key from stored-key */
     .prefetchEntryKey = dbDictPrefetchEntryKey,
     .prefetchEntryValue = dbDictPrefetchEntryValue,
@@ -665,6 +676,7 @@ dictType dbExpiresDictType = {
     dictResizeAllowed,          /* allow to resize */
     .no_value = 1,              /* keys and values are unified (kvobj) */
     .keys_are_odd = 0,          /* simple kvobj (robj) struct */
+    .stored_key_is_kvobj = 1,
     .keyFromStoredKey = kvGetKey,   /* get key from stored-key */
 };
 
@@ -1007,7 +1019,7 @@ int clientsCronResizeOutputBuffer(client *c, mstime_t now_ms) {
     if (new_buffer_size) {
         oldbuf = c->buf;
         c->buf = zmalloc_usable(new_buffer_size, &c->buf_usable_size);
-        memcpy(c->buf,oldbuf,c->bufpos);
+        S2603_MEMCPY(c->buf,oldbuf,c->bufpos);
         zfree(oldbuf);
     }
     return 0;
@@ -1131,6 +1143,9 @@ void removeClientFromMemUsageBucket(client *c, int allow_eviction) {
  * returns 1 if client eviction for this client is allowed, 0 otherwise.
  */
 int updateClientMemUsageAndBucket(client *c) {
+    if (likely(server.maxmemory_clients == 0 && c->mem_usage_bucket == NULL))
+        return 0;
+
     /* The unlikely case this function was called from a thread different
      * than the main one is a module call from a spawned thread. This is safe
      * since this call must have been made after calling
@@ -2024,7 +2039,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
         flushAppendOnlyFile(0);
 
     /* Record time consumption of AOF writing. */
-    durationAddSample(EL_DURATION_TYPE_AOF, getMonotonicUs() - aof_start_time);
+    durationAddSampleFast(EL_DURATION_TYPE_AOF, getMonotonicUs() - aof_start_time);
 
     /* Update the fsynced replica offset.
      * If an initial rewrite is in progress then not all data is guaranteed to have actually been
@@ -2097,10 +2112,10 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Record eventloop latency. */
     if (server.el_start > 0) {
         monotime el_duration = getMonotonicUs() - server.el_start;
-        durationAddSample(EL_DURATION_TYPE_EL, el_duration);
+        durationAddSampleFast(EL_DURATION_TYPE_EL, el_duration);
     }
     server.el_cron_duration += duration_before_aof + duration_after_write;
-    durationAddSample(EL_DURATION_TYPE_CRON, server.el_cron_duration);
+    durationAddSampleFast(EL_DURATION_TYPE_CRON, server.el_cron_duration);
     server.el_cron_duration = 0;
     /* Record max command count per cycle. */
     if (server.stat_numcommands > server.el_cmd_cnt_start) {
@@ -2386,7 +2401,7 @@ void initServerConfig(void) {
     server.bindaddr_count = CONFIG_DEFAULT_BINDADDR_COUNT;
     for (j = 0; j < CONFIG_DEFAULT_BINDADDR_COUNT; j++)
         server.bindaddr[j] = zstrdup(default_bindaddr[j]);
-    memset(server.listeners, 0x00, sizeof(server.listeners));
+    S2603_MEMSET(server.listeners, 0x00, sizeof(server.listeners));
     server.active_expire_enabled = 1;
     server.allow_access_expired = 0;
     server.allow_access_trimmed = 0;
@@ -2415,7 +2430,7 @@ void initServerConfig(void) {
     server.active_defrag_configuration_changed = 0;
     server.notify_keyspace_events = 0;
     server.blocked_clients = 0;
-    memset(server.blocked_clients_by_type,0,
+    S2603_MEMSET(server.blocked_clients_by_type,0,
            sizeof(server.blocked_clients_by_type));
     server.shutdown_asap = 0;
     server.crashing = 0;
@@ -2904,7 +2919,7 @@ void resetServerStats(void) {
         server.inst_metric[j].idx = 0;
         server.inst_metric[j].last_sample_base = 0;
         server.inst_metric[j].last_sample_value = 0;
-        memset(server.inst_metric[j].samples,0,
+        S2603_MEMSET(server.inst_metric[j].samples,0,
             sizeof(server.inst_metric[j].samples));
     }
     server.stat_aof_rewrites = 0;
@@ -2929,7 +2944,7 @@ void resetServerStats(void) {
     atomicSet(server.stat_total_client_process_input_buff_events, 0);
     server.stat_eventloop_cycles_with_clients_input_buff_processing = 0;
     stat_prev_total_client_process_input_buff_events = 0;
-    memset(server.duration_stats, 0, sizeof(durationStats) * EL_DURATION_TYPE_NUM);
+    S2603_MEMSET(server.duration_stats, 0, sizeof(durationStats) * EL_DURATION_TYPE_NUM);
     server.el_cmd_cnt_max = 0;
     server.stat_slowlog_count = 0;
     server.stat_slowlog_time_us_sum = 0;
@@ -2990,7 +3005,7 @@ void initServer(void) {
     server.clients_waiting_acks = listCreate();
     server.get_ack_from_slaves = 0;
     server.paused_actions = 0;
-    memset(server.client_pause_per_purpose, 0,
+    S2603_MEMSET(server.client_pause_per_purpose, 0,
            sizeof(server.client_pause_per_purpose));
     server.postponed_clients = listCreate();
     server.events_processed_while_blocked = 0;
@@ -3116,7 +3131,7 @@ void initServer(void) {
     server.aof_last_write_errno = 0;
     server.repl_good_slaves_count = 0;
     server.last_sig_received = 0;
-    memset(server.io_threads_clients_num, 0, sizeof(server.io_threads_clients_num));
+    S2603_MEMSET(server.io_threads_clients_num, 0, sizeof(server.io_threads_clients_num));
     atomicSetWithSync(server.running, 0);
     server.accum_call_count_since_ustime = 0;
     server.monotonic_us_when_ustime = 0;
@@ -3300,7 +3315,7 @@ void InitServerLast(void) {
  * and one should use the new key specs scheme.
  */
 void populateCommandLegacyRangeSpec(struct redisCommand *c) {
-    memset(&c->legacy_range_key_spec, 0, sizeof(c->legacy_range_key_spec));
+    S2603_MEMSET(&c->legacy_range_key_spec, 0, sizeof(c->legacy_range_key_spec));
 
     /* Set the movablekeys flag if we have a GETKEYS flag for modules.
      * Note that for native redis commands, we always have keyspecs,
@@ -3849,12 +3864,20 @@ void postExecutionUnitOperations(void) {
 
     firePostExecutionUnitJobs();
 
+    /* The common command path has neither extra propagation nor a yielding
+     * module. Avoid two out-of-line calls after every command. */
+    if (likely(server.also_propagate.numops == 0 &&
+               !server.busy_module_yield_flags))
+        return;
+
     /* If we are at the top-most call() and not inside a an active module
      * context (e.g. within a module timer) we can propagate what we accumulated. */
-    propagatePendingCommands();
+    if (server.also_propagate.numops)
+        propagatePendingCommands();
 
     /* Module subsystem post-execution-unit logic */
-    modulePostExecutionUnitOperations();
+    if (server.busy_module_yield_flags)
+        modulePostExecutionUnitOperations();
 }
 
 /* Increment the command failure counters (either rejected_calls or failed_calls).
@@ -3934,13 +3957,13 @@ void call(client *c, int flags) {
 
     /* When call() is issued during loading the AOF we don't want commands called
      * from module, exec or LUA to go into the slowlog or to populate statistics. */
-    int update_command_stats = !isAOFLoadingContext();
+    int update_command_stats = likely(!isAOFLoadingContext());
 
     /* We want to be aware of a client which is making a first time attempt to execute this command
      * and a client which is reprocessing command again (after being unblocked).
      * Blocked clients can be blocked in different places and not always it means the call() function has been
      * called. For example this is required for avoiding double logging to monitors.*/
-    int reprocessing_command = (c->flags & CLIENT_REEXECUTING_COMMAND) ? 1 : 0;
+    int reprocessing_command = unlikely(c->flags & CLIENT_REEXECUTING_COMMAND);
 
     /* Initialization: clear the flags that must be set by the command on
      * demand, and initialize the array for additional commands propagation. */
@@ -3959,7 +3982,9 @@ void call(client *c, int flags) {
     incrCommandStatsOnError(NULL, 0);
 
     /* Use monotonic clock if available, and update cached time if needed */
-    const int use_hw_clock = monotonicGetType() == MONOTONIC_CLOCK_HW;
+    static int use_hw_clock = -1;
+    if (unlikely(use_hw_clock < 0))
+        use_hw_clock = monotonicGetType() == MONOTONIC_CLOCK_HW;
     monotime monotonic_start = 0;
     if (use_hw_clock) {
         monotonic_start = getMonotonicUs();
@@ -3997,7 +4022,7 @@ void call(client *c, int flags) {
 
     /* In case client is blocked after trying to execute the command,
      * it means the execution is not yet completed and we MIGHT reprocess the command in the future. */
-    if (!(c->flags & CLIENT_BLOCKED)) c->flags &= ~(CLIENT_EXECUTING_COMMAND);
+    if (likely(!(c->flags & CLIENT_BLOCKED))) c->flags &= ~(CLIENT_EXECUTING_COMMAND);
 
     /* In order to avoid performance implication due to querying the clock using a system call 3 times,
      * we use a monotonic clock, when we are sure its cost is very low, and fall back to non-monotonic call otherwise. */
@@ -4023,7 +4048,7 @@ void call(client *c, int flags) {
 
     /* After executing command, we will close the client after writing entire
      * reply if it is set 'CLIENT_CLOSE_AFTER_COMMAND' flag. */
-    if (c->flags & CLIENT_CLOSE_AFTER_COMMAND) {
+    if (unlikely(c->flags & CLIENT_CLOSE_AFTER_COMMAND)) {
         c->flags &= ~CLIENT_CLOSE_AFTER_COMMAND;
         c->flags |= CLIENT_CLOSE_AFTER_REPLY;
     }
@@ -4040,20 +4065,23 @@ void call(client *c, int flags) {
                                "fast-command" : "command";
         latencyAddSampleIfNeeded(latency_event,duration/1000);
         if (server.execution_nesting == 0)
-            durationAddSample(EL_DURATION_TYPE_CMD, duration);
+            durationAddSampleFast(EL_DURATION_TYPE_CMD, duration);
     }
 
     /* Log the command into the Slow log if needed.
      * If the client is blocked we will handle slowlog when it is unblocked. */
-    if (update_command_stats && !(c->flags & CLIENT_BLOCKED))
+    if (unlikely(update_command_stats && !(c->flags & CLIENT_BLOCKED) &&
+        server.slowlog_log_slower_than >= 0 && server.slowlog_max_len &&
+        c->duration >= server.slowlog_log_slower_than))
         slowlogPushCurrentCommand(c, real_cmd, c->duration);
 
     /* Send the command to clients in MONITOR mode if applicable,
      * since some administrative commands are considered too dangerous to be shown.
      * Other exceptions is a client which is unblocked and retrying to process the command
      * or we are currently in the process of loading AOF. */
-    if (update_command_stats && !reprocessing_command &&
-        !(c->cmd->flags & (CMD_SKIP_MONITOR|CMD_ADMIN)))
+    if (unlikely(update_command_stats && !reprocessing_command && server.monitors &&
+        listLength(server.monitors) &&
+        !(c->cmd->flags & (CMD_SKIP_MONITOR|CMD_ADMIN))))
     {
         robj **argv = c->original_argv ? c->original_argv : c->argv;
         int argc = c->original_argv ? c->original_argc : c->argc;
@@ -4062,12 +4090,15 @@ void call(client *c, int flags) {
 
     /* Populate the per-command and per-slot statistics that we show in INFO commandstats and CLUSTER SLOT-STATS,
      * respectively. If the client is blocked we will handle latency stats and duration when it is unblocked. */
-    if (update_command_stats && !(c->flags & CLIENT_BLOCKED)) {
+    if (likely(update_command_stats && !(c->flags & CLIENT_BLOCKED))) {
         real_cmd->calls++;
         real_cmd->microseconds += c->duration;
         if (server.latency_tracking_enabled && !(c->flags & CLIENT_BLOCKED))
             updateCommandLatencyHistogram(&(real_cmd->latency_histogram), c->duration*1000);
-        clusterSlotStatsAddCpuDuration(c, c->duration);
+        if (unlikely(server.cluster_enabled &&
+                     (server.cluster_slot_stats_enabled & CLUSTER_SLOT_STATS_CPU) &&
+                     c->slot != INVALID_CLUSTER_SLOT))
+            clusterSlotStatsAddCpuDuration(c, c->duration);
     }
 
     /* Populate the per-key hotkey stats. Before updating stats for a command
@@ -4077,8 +4108,9 @@ void call(client *c, int flags) {
      * NOTE: even though we update the network bytes during nested calls we
      * only update the duration, since the outer-most call records the whole
      * duration. */
-    if (update_command_stats && !(c->flags & CLIENT_BLOCKED) &&
-        (!server.execution_nesting || server.in_exec))
+    if (unlikely(update_command_stats && !(c->flags & CLIENT_BLOCKED) &&
+        server.hotkeys && server.hotkeys->active &&
+        (!server.execution_nesting || server.in_exec)))
     {
         /* First we need to prepare the hotkeyStats for updates */
         hotkeyStatsPreCurrentCmd(server.hotkeys, c);
@@ -4090,7 +4122,7 @@ void call(client *c, int flags) {
 
     /* The duration needs to be reset after each call except for a blocked command,
      * which is expected to record and reset the duration after unblocking. */
-    if (!(c->flags & CLIENT_BLOCKED)) {
+    if (likely(!(c->flags & CLIENT_BLOCKED))) {
         c->duration = 0;
     }
 
@@ -4174,12 +4206,14 @@ void call(client *c, int flags) {
         /* Update the current cmd's keys with the commands output bytes */
         hotkeyMetrics metrics =
             {0, c->net_output_bytes_curr_cmd + c->net_input_bytes_curr_cmd};
-        hotkeyStatsUpdateCurrentCmd(server.hotkeys, metrics);
+        if (server.hotkeys && server.hotkeys->active)
+            hotkeyStatsUpdateCurrentCmd(server.hotkeys, metrics);
 
         /* Just like curr cmd setup we only do the cleanup in case we are not in
          * a nested command. For MULTI/EXEC, we do cleanup for each individual
          * command. */
-        if (!server.execution_nesting || server.in_exec)
+        if (server.hotkeys && server.hotkeys->active &&
+            (!server.execution_nesting || server.in_exec))
             hotkeyStatsPostCurrentCmd(server.hotkeys);
     }
 
@@ -4253,13 +4287,18 @@ void afterCommand(client *c) {
     postExecutionUnitOperations();
 
     /* Flush pending tracking invalidations. */
-    trackingHandlePendingKeyInvalidations();
+    if (unlikely(listLength(server.tracking_pending_keys)))
+        trackingHandlePendingKeyInvalidations();
 
-    clusterSlotStatsAddNetworkBytesOutForUserClient(c);
+    if (unlikely(server.cluster_enabled &&
+                 (server.cluster_slot_stats_enabled & CLUSTER_SLOT_STATS_NET) &&
+                 c->slot != INVALID_CLUSTER_SLOT))
+        clusterSlotStatsAddNetworkBytesOutForUserClient(c);
 
     /* Flush other pending push messages. only when we are not in nested call.
      * So the messages are not interleaved with transaction response. */
-    if (!server.execution_nesting)
+    if (unlikely(!server.execution_nesting &&
+                 listLength(server.pending_push_messages)))
         listJoin(c->reply, server.pending_push_messages);
 
     /* Run debug assertions if any are enabled */
@@ -4340,26 +4379,25 @@ uint64_t getCommandFlags(client *c) {
 
 void preprocessCommand(client *c, pendingCommand *pcmd) {
     pcmd->slot = INVALID_CLUSTER_SLOT;
-    if (pcmd->argc == 0)
+    if (unlikely(pcmd->argc == 0))
         return;
 
     /* Check if we can reuse the previous command instead of looking it up.
      * The previous command is either the penultimate pending command (if it exists), or c->lastcmd. */
     struct redisCommand *last_cmd = pcmd->prev ? pcmd->prev->cmd : c->lastcmd;
 
-    if (isCommandReusable(last_cmd, pcmd->argv[0]))
+    if (likely(isCommandReusable(last_cmd, pcmd->argv[0])))
         pcmd->cmd = last_cmd;
     else
         pcmd->cmd = lookupCommand(pcmd->argv, pcmd->argc);
 
-    if (!pcmd->cmd) {
+    if (unlikely(!pcmd->cmd)) {
         pcmd->read_error = CLIENT_READ_COMMAND_NOT_FOUND;
         return;
     }
 
-    if ((pcmd->cmd->arity > 0 && pcmd->cmd->arity != pcmd->argc) ||
-        (pcmd->argc < -pcmd->cmd->arity))
-    {
+    if (unlikely((pcmd->cmd->arity > 0 && pcmd->cmd->arity != pcmd->argc) ||
+                 (pcmd->argc < -pcmd->cmd->arity))) {
         pcmd->read_error = CLIENT_READ_BAD_ARITY;
         return;
     }
@@ -4389,7 +4427,7 @@ void preprocessCommand(client *c, pendingCommand *pcmd) {
  * other operations can be performed by the caller. Otherwise
  * if C_ERR is returned the client was destroyed (i.e. after QUIT). */
 int processCommand(client *c) {
-    if (!scriptIsTimedout()) {
+    if (likely(!scriptIsTimedout())) {
         /* Both EXEC and scripts call call() directly so there should be
          * no way in_exec or scriptIsRunning() is 1.
          * That is unless lua_timedout, in which case client may run
@@ -4400,17 +4438,17 @@ int processCommand(client *c) {
 
     /* in case we are starting to ProcessCommand and we already have a command we assume
      * this is a reprocessing of this command, so we do not want to perform some of the actions again. */
-    int client_reprocessing_command = c->cmd ? 1 : 0;
+    int client_reprocessing_command = unlikely(c->cmd != NULL);
 
     /* only run command filter if not reprocessing command */
-    if (!client_reprocessing_command) {
+    if (likely(!client_reprocessing_command)) {
         moduleCallCommandFilters(c);
-        reqresAppendRequest(c);
+        S2603_REQRES_APPEND_REQUEST(c);
     }
 
     /* If we're inside a module blocked context yielding that wants to avoid
      * processing clients, postpone the command. */
-    if (server.busy_module_yield_flags != BUSY_MODULE_YIELD_NONE &&
+    if (unlikely(server.busy_module_yield_flags != BUSY_MODULE_YIELD_NONE) &&
         !(server.busy_module_yield_flags & BUSY_MODULE_YIELD_CLIENTS))
     {
         blockPostponeClient(c);
@@ -4421,14 +4459,14 @@ int processCommand(client *c) {
      * such as wrong arity, bad command name and so forth.
      * In case we are reprocessing a command after it was blocked,
      * we do not have to repeat the same checks */
-    if (!client_reprocessing_command) {
+    if (likely(!client_reprocessing_command)) {
         /* check if we can reuse the last command instead of looking up if we already have that info */
         struct redisCommand *cmd = c->lookedcmd;
 
         /* The command may have been modified by modules (e.g., in CommandFilters callbacks),
          * so we need to look it up again. */
-        if (!cmd) {
-            if (isCommandReusable(c->lastcmd, c->argv[0]))
+        if (unlikely(!cmd)) {
+            if (likely(isCommandReusable(c->lastcmd, c->argv[0])))
                 cmd = c->lastcmd;
             else
                 cmd = lookupCommand(c->argv, c->argc);
@@ -4461,7 +4499,7 @@ int processCommand(client *c) {
 
 
         /* Check if the command is marked as protected and the relevant configuration allows it */
-        if (c->cmd->flags & CMD_PROTECTED) {
+        if (unlikely(c->cmd->flags & CMD_PROTECTED)) {
             if ((c->cmd->proc == debugCommand && !allowProtectedAction(server.enable_debug_cmd, c)) ||
                 (c->cmd->proc == moduleCommand && !allowProtectedAction(server.enable_module_cmd, c)))
             {
@@ -4492,9 +4530,9 @@ int processCommand(client *c) {
                                    (c->cmd->proc == execCommand && (c->mstate.cmd_flags & (CMD_WRITE | CMD_MAY_REPLICATE)));
     int is_deny_async_loading_command = (cmd_flags & CMD_NO_ASYNC_LOADING) ||
                                         (c->cmd->proc == execCommand && (c->mstate.cmd_flags & CMD_NO_ASYNC_LOADING));
-    int obey_client = mustObeyClient(c);
 
-    if (authRequired(c)) {
+    int obey_client = mustObeyClient(c);
+    if (unlikely(authRequired(c))) {
         /* AUTH and HELLO and no auth commands are valid even in
          * non-authenticated state. */
         if (!(c->cmd->flags & CMD_NO_AUTH)) {
@@ -4503,7 +4541,7 @@ int processCommand(client *c) {
         }
     }
 
-    if (c->flags & CLIENT_MULTI && c->cmd->flags & CMD_NO_MULTI) {
+    if (unlikely(c->flags & CLIENT_MULTI && c->cmd->flags & CMD_NO_MULTI)) {
         rejectCommandFormat(c,"Command not allowed inside a transaction");
         return C_OK;
     }
@@ -4512,7 +4550,7 @@ int processCommand(client *c) {
      * ACLs. */
     int acl_errpos;
     int acl_retval = ACLCheckAllPerm(c,&acl_errpos);
-    if (acl_retval != ACL_OK) {
+    if (unlikely(acl_retval != ACL_OK)) {
         addACLLogEntry(c,acl_retval,(c->flags & CLIENT_MULTI) ? ACL_LOG_CTX_MULTI : ACL_LOG_CTX_TOPLEVEL,acl_errpos,NULL,NULL);
         sds msg = getAclErrorMessage(acl_retval, c->user, c->cmd, c->argv[acl_errpos]->ptr, 0);
         rejectCommandFormat(c, "-NOPERM %s", msg);
@@ -4524,8 +4562,8 @@ int processCommand(client *c) {
      * However we don't perform the redirection if:
      * 1) The sender of this command is our master.
      * 2) The command has no key arguments. */
-    if (server.cluster_enabled &&
-        !mustObeyClient(c) &&
+    if (unlikely(server.cluster_enabled) &&
+        !obey_client &&
         !(!(c->cmd->flags&CMD_MOVABLE_KEYS) && c->cmd->key_specs_num == 0 &&
           c->cmd->proc != execCommand))
     {
@@ -4546,7 +4584,7 @@ int processCommand(client *c) {
     }
 
     /* Check if the command keys are all in the same slot for cluster compatibility */
-    if (server.cluster_compatibility_sample_ratio && !server.cluster_enabled &&
+    if (unlikely(server.cluster_compatibility_sample_ratio) && !server.cluster_enabled &&
         !(!(c->cmd->flags&CMD_MOVABLE_KEYS) && c->cmd->key_specs_num == 0 &&
           c->cmd->proc != execCommand) && SHOULD_CLUSTER_COMPATIBILITY_SAMPLE())
     {
@@ -4563,7 +4601,8 @@ int processCommand(client *c) {
     /* Disconnect some clients if total clients memory is too high. We do this
      * before key eviction, after the last command was executed and consumed
      * some client output buffer memory. */
-    evictClients();
+    if (unlikely(server.client_mem_usage_buckets))
+        evictClients();
     if (server.current_client == NULL) {
         /* If we evicted ourself then abort processing the command */
         return C_ERR;
@@ -4575,7 +4614,7 @@ int processCommand(client *c) {
      * the event loop since there is a busy Lua script running in timeout
      * condition, to avoid mixing the propagation of scripts with the
      * propagation of DELs due to eviction. */
-    if (server.maxmemory && !isInsideYieldingLongCommand()) {
+    if (unlikely(server.maxmemory) && !isInsideYieldingLongCommand()) {
         int out_of_memory = (performEvictions() == EVICT_FAIL);
 
         /* performEvictions may evict keys, so we need flush pending tracking
@@ -4603,12 +4642,17 @@ int processCommand(client *c) {
 
     /* Make sure to use a reasonable amount of memory for client side
      * caching metadata. */
-    if (server.tracking_clients) trackingLimitUsedSlots();
+    if (unlikely(server.tracking_clients)) trackingLimitUsedSlots();
 
     /* Don't accept write commands if there are problems persisting on disk
      * unless coming from our master, in which case check the replica ignore
      * disk write error config to either log or crash. */
-    int deny_write_type = writeCommandsDeniedByDiskError();
+    int deny_write_type = DISK_ERROR_TYPE_NONE;
+    if (unlikely((server.stop_writes_on_bgsave_err &&
+                  server.saveparamslen > 0 &&
+                  server.lastbgsave_status == C_ERR) ||
+                 server.aof_state != AOF_OFF))
+        deny_write_type = writeCommandsDeniedByDiskError();
     if (deny_write_type != DISK_ERROR_TYPE_NONE &&
         (is_write_command || c->cmd->proc == pingCommand))
     {
@@ -4635,14 +4679,17 @@ int processCommand(client *c) {
 
     /* Don't accept write commands if there are not enough good slaves and
      * user configured the min-slaves-to-write option. */
-    if (is_write_command && !checkGoodReplicasStatus()) {
+    if (unlikely(is_write_command && !server.masterhost &&
+                 server.repl_min_slaves_max_lag &&
+                 server.repl_min_slaves_to_write &&
+                 server.repl_good_slaves_count < server.repl_min_slaves_to_write)) {
         rejectCommand(c, shared.noreplicaserr);
         return C_OK;
     }
 
     /* Don't accept write commands if this is a read only slave. But
      * accept write commands if this is our master. */
-    if (server.masterhost && server.repl_slave_ro &&
+    if (unlikely(server.masterhost && server.repl_slave_ro) &&
         !obey_client &&
         is_write_command)
     {
@@ -4736,16 +4783,17 @@ int processCommand(client *c) {
     /* Prevent a replica from sending commands that access the keyspace.
      * The main objective here is to prevent abuse of client pause check
      * from which replicas are exempt. */
-    if ((c->flags & CLIENT_SLAVE) && (is_may_replicate_command || is_write_command || is_read_command)) {
+    if (unlikely(c->flags & CLIENT_SLAVE) &&
+        (is_may_replicate_command || is_write_command || is_read_command)) {
         rejectCommandFormat(c, "Replica can't interact with the keyspace");
         return C_OK;
     }
 
     /* If the server is paused, block the client until
      * the pause has ended. Replicas are never paused. */
-    if (!(c->flags & CLIENT_SLAVE) && 
+    if (unlikely(!(c->flags & CLIENT_SLAVE) &&
         ((isPausedActions(PAUSE_ACTION_CLIENT_ALL)) ||
-        ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command)))
+        ((isPausedActions(PAUSE_ACTION_CLIENT_WRITE)) && is_may_replicate_command))))
     {
         blockPostponeClient(c);
         return C_OK;       
@@ -6052,7 +6100,7 @@ const char *getSafeInfoString(const char *s, size_t len, char **tmp) {
     if (mempbrk(s, len, unsafe_info_chars,sizeof(unsafe_info_chars)-1)
         == NULL) return s;
     char *new = *tmp = zmalloc(len + 1);
-    memcpy(new, s, len);
+    S2603_MEMCPY(new, s, len);
     new[len] = '\0';
     return memmapchars(new, len, unsafe_info_chars, unsafe_info_chars_substs,
                        sizeof(unsafe_info_chars)-1);
@@ -7061,6 +7109,13 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "allocator_frag_bytes_lua:%zu\r\n", server.cron_malloc_stats.lua_allocator_frag_smallbins_bytes));
     }
 
+#ifdef REDIS_RVV_COVERAGE
+    if (all_sections || dictFind(section_dict, "s2603") != NULL) {
+        if (sections++) info = sdscat(info,"\r\n");
+        info = redisRvvCoverageAppendInfoSection(info);
+    }
+#endif
+
     return info;
 }
 
@@ -7644,7 +7699,7 @@ void loadDataFromDisk(void) {
             {
                 rsi_is_valid = 1;
                 if (!iAmMaster()) {
-                    memcpy(server.replid,rsi.repl_id,sizeof(server.replid));
+                    S2603_MEMCPY(server.replid,rsi.repl_id,sizeof(server.replid));
                     server.master_repl_offset = rsi.repl_offset;
                     /* If this is a replica, create a cached master from this
                      * information, in order to allow partial resynchronizations
@@ -7655,7 +7710,7 @@ void loadDataFromDisk(void) {
                     /* If this is a master, we can save the replication info
                      * as secondary ID and offset, in order to allow replicas
                      * to partial resynchronizations with masters. */
-                    memcpy(server.replid2,rsi.repl_id,sizeof(server.replid));
+                    S2603_MEMCPY(server.replid2,rsi.repl_id,sizeof(server.replid));
                     server.second_replid_offset = rsi.repl_offset+1;
                     /* Rebase master_repl_offset from rsi.repl_offset. */
                     server.master_repl_offset += rsi.repl_offset;

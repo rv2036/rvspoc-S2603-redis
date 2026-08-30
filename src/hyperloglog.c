@@ -15,6 +15,11 @@
  */
 
 #include "server.h"
+#ifdef __riscv_vector
+#include <riscv_vector.h>
+#include "rvv_runtime.h"
+#endif
+#include "rvv_coverage.h"
 
 #include <stdint.h>
 #include <math.h>
@@ -420,11 +425,7 @@ uint64_t MurmurHash64A (const void * key, size_t len, unsigned int seed) {
         uint64_t k;
 
 #if (BYTE_ORDER == LITTLE_ENDIAN)
-    #ifdef USE_ALIGNED_ACCESS
-        memcpy(&k,data,sizeof(uint64_t));
-    #else
-        k = *((uint64_t*)data);
-    #endif
+        S2603_MEMCPY(&k,data,sizeof(uint64_t));
 #else
         k = (uint64_t) data[0];
         k |= (uint64_t) data[1] << 8;
@@ -539,7 +540,11 @@ void hllDenseRegHisto(uint8_t *registers, int* reghisto) {
         uint8_t *r = registers;
         unsigned long r0, r1, r2, r3, r4, r5, r6, r7, r8, r9,
                       r10, r11, r12, r13, r14, r15;
-        int h0[64] = {0}, h1[64] = {0}, h2[64] = {0}, h3[64] = {0};
+        int h0[64], h1[64], h2[64], h3[64];
+        S2603_MEMSET(h0, 0, sizeof(h0));
+        S2603_MEMSET(h1, 0, sizeof(h1));
+        S2603_MEMSET(h2, 0, sizeof(h2));
+        S2603_MEMSET(h3, 0, sizeof(h3));
 
         for (j = 0; j < 1024; j++) {
             /* Handle 16 registers per iteration. */
@@ -879,9 +884,9 @@ int hllSparseSet(robj *o, long index, uint8_t count) {
     if (deltalen > 0 &&
         sdslen(o->ptr) + deltalen > server.hll_sparse_max_bytes) goto promote;
     serverAssert(sdslen(o->ptr) + deltalen <= sdsalloc(o->ptr));
-    if (deltalen && next) memmove(next+deltalen,next,end-next);
+    if (deltalen && next) S2603_MEMMOVE(next+deltalen,next,end-next);
     sdsIncrLen(o->ptr,deltalen);
-    memcpy(p,seq,seqlen);
+    S2603_MEMCPY(p,seq,seqlen);
     end += deltalen;
 
 updated:
@@ -909,7 +914,7 @@ updated:
                 int len = HLL_SPARSE_VAL_LEN(p)+HLL_SPARSE_VAL_LEN(p+1);
                 if (len <= HLL_SPARSE_VAL_MAX_LEN) {
                     HLL_SPARSE_VAL_SET(p+1,v1,len);
-                    memmove(p,p+1,end-p);
+                    S2603_MEMMOVE(p,p+1,end-p);
                     sdsIncrLen(o->ptr,-1);
                     end--;
                     /* After a merge we reiterate without incrementing 'p'
@@ -1015,7 +1020,11 @@ void hllRawRegHisto(uint8_t *registers, int* reghisto) {
      * maps to a different accumulator to maximize ILP. Accumulator
      * assignment is by byte index mod 4: bytes 0,4 → h0, 1,5 → h1,
      * 2,6 → h2, 3,7 → h3. */
-    int h0[64] = {0}, h1[64] = {0}, h2[64] = {0}, h3[64] = {0};
+    int h0[64], h1[64], h2[64], h3[64];
+    S2603_MEMSET(h0, 0, sizeof(h0));
+    S2603_MEMSET(h1, 0, sizeof(h1));
+    S2603_MEMSET(h2, 0, sizeof(h2));
+    S2603_MEMSET(h3, 0, sizeof(h3));
     uint8_t *r = registers;
     int j;
 
@@ -1093,7 +1102,8 @@ uint64_t hllCount(struct hllhdr *hdr, int *invalid) {
      * able to return. However it is slow to check for sanity of the
      * input: instead we history array at a safe size: overflows will
      * just write data to wrong, but correctly allocated, places. */
-    int reghisto[64] = {0};
+    int reghisto[64];
+    S2603_MEMSET(reghisto, 0, sizeof(reghisto));
 
     /* Compute register histogram */
     if (hdr->encoding == HLL_DENSE) {
@@ -1304,12 +1314,212 @@ void hllMergeDenseAarch64(uint8_t *reg_raw, const uint8_t *reg_dense) {
 }
 #endif /* HAVE_AARCH64_NEON */
 
+/* Merge four packed 6-bit dense registers per three source bytes. Segment
+ * loads/stores follow the interleaved packed layout without a temporary. */
+#ifdef __riscv_vector
+
+/* GCC 13's RVV header has no segment tuple types; keep the measured m8
+ * strided fallback until the compiler advertises intrinsic 1.2.0. */
+#if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+static __attribute__((noinline)) void hllMergeDenseRvv(uint8_t *reg_raw, const uint8_t *reg_dense) {
+    size_t groups = HLL_REGISTERS / 4;
+    size_t vlmax = __riscv_vsetvl_e8m2(groups);
+
+    while (groups) {
+        size_t vl = groups > vlmax ? vlmax : __riscv_vsetvl_e8m2(groups);
+        vuint8m2x3_t packed = __riscv_vlseg3e8_v_u8m2x3(reg_dense, vl);
+        vuint8m2x4_t old = __riscv_vlseg4e8_v_u8m2x4(reg_raw, vl);
+        vuint8m2_t b0 = __riscv_vget_v_u8m2x3_u8m2(packed, 0);
+        vuint8m2_t b1 = __riscv_vget_v_u8m2x3_u8m2(packed, 1);
+        vuint8m2_t b2 = __riscv_vget_v_u8m2x3_u8m2(packed, 2);
+        vuint8m2_t r0 = __riscv_vget_v_u8m2x4_u8m2(old, 0);
+        vuint8m2_t r1 = __riscv_vget_v_u8m2x4_u8m2(old, 1);
+        vuint8m2_t r2 = __riscv_vget_v_u8m2x4_u8m2(old, 2);
+        vuint8m2_t r3 = __riscv_vget_v_u8m2x4_u8m2(old, 3);
+
+        r0 = __riscv_vmaxu_vv_u8m2(r0, __riscv_vand_vx_u8m2(b0, 0x3f, vl), vl);
+        r1 = __riscv_vmaxu_vv_u8m2(r1, __riscv_vand_vx_u8m2(__riscv_vor_vv_u8m2(
+                    __riscv_vsrl_vx_u8m2(b0, 6, vl), __riscv_vsll_vx_u8m2(b1, 2, vl), vl), 0x3f, vl), vl);
+        r2 = __riscv_vmaxu_vv_u8m2(r2, __riscv_vand_vx_u8m2(__riscv_vor_vv_u8m2(
+                    __riscv_vsrl_vx_u8m2(b1, 4, vl), __riscv_vsll_vx_u8m2(b2, 4, vl), vl), 0x3f, vl), vl);
+        r3 = __riscv_vmaxu_vv_u8m2(r3, __riscv_vsrl_vx_u8m2(b2, 2, vl), vl);
+
+        old = __riscv_vset_v_u8m2_u8m2x4(old, 0, r0);
+        old = __riscv_vset_v_u8m2_u8m2x4(old, 1, r1);
+        old = __riscv_vset_v_u8m2_u8m2x4(old, 2, r2);
+        old = __riscv_vset_v_u8m2_u8m2x4(old, 3, r3);
+        __riscv_vsseg4e8_v_u8m2x4(reg_raw, old, vl);
+
+        reg_dense += vl * 3;
+        reg_raw += vl * 4;
+        groups -= vl;
+    }
+}
+#else
+static __attribute__((noinline)) void hllMergeDenseRvv(uint8_t *reg_raw, const uint8_t *reg_dense) {
+    size_t groups = HLL_REGISTERS / 4;
+    size_t vlmax = __riscv_vsetvl_e8m8(groups);
+
+    while (groups) {
+        size_t vl = groups > vlmax ? vlmax : __riscv_vsetvl_e8m8(groups);
+        vuint8m8_t b0 = __riscv_vlse8_v_u8m8(reg_dense, 3, vl);
+        vuint8m8_t b1 = __riscv_vlse8_v_u8m8(reg_dense + 1, 3, vl);
+        vuint8m8_t b2 = __riscv_vlse8_v_u8m8(reg_dense + 2, 3, vl);
+        vuint8m8_t old;
+        vuint8m8_t value;
+
+        old = __riscv_vlse8_v_u8m8(reg_raw, 4, vl);
+        value = __riscv_vand_vx_u8m8(b0, 0x3f, vl);
+        __riscv_vsse8_v_u8m8(reg_raw, 4, __riscv_vmaxu_vv_u8m8(old, value, vl), vl);
+
+        old = __riscv_vlse8_v_u8m8(reg_raw + 1, 4, vl);
+        value = __riscv_vor_vv_u8m8(__riscv_vsrl_vx_u8m8(b0, 6, vl),
+                __riscv_vsll_vx_u8m8(b1, 2, vl), vl);
+        value = __riscv_vand_vx_u8m8(value, 0x3f, vl);
+        __riscv_vsse8_v_u8m8(reg_raw + 1, 4, __riscv_vmaxu_vv_u8m8(old, value, vl), vl);
+
+        old = __riscv_vlse8_v_u8m8(reg_raw + 2, 4, vl);
+        value = __riscv_vor_vv_u8m8(__riscv_vsrl_vx_u8m8(b1, 4, vl),
+                __riscv_vsll_vx_u8m8(b2, 4, vl), vl);
+        value = __riscv_vand_vx_u8m8(value, 0x3f, vl);
+        __riscv_vsse8_v_u8m8(reg_raw + 2, 4, __riscv_vmaxu_vv_u8m8(old, value, vl), vl);
+
+        old = __riscv_vlse8_v_u8m8(reg_raw + 3, 4, vl);
+        value = __riscv_vsrl_vx_u8m8(b2, 2, vl);
+        __riscv_vsse8_v_u8m8(reg_raw + 3, 4, __riscv_vmaxu_vv_u8m8(old, value, vl), vl);
+
+        reg_dense += vl * 3;
+        reg_raw += vl * 4;
+        groups -= vl;
+    }
+}
+#endif
+#endif
+
+/* The first dense source is merged into a zeroed raw array.  Decode directly
+ * into that array instead of loading four old lanes and executing vmax. */
+void hllMergeDense(uint8_t *reg_raw, const uint8_t *reg_dense);
+#ifdef HAVE_AVX2
+void hllMergeDenseAVX2(uint8_t *reg_raw, const uint8_t *reg_dense);
+#endif
+#ifdef __riscv_vector
+#if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+static __attribute__((noinline)) void hllDecodeDenseRvv(uint8_t *reg_raw, const uint8_t *reg_dense) {
+    size_t groups = HLL_REGISTERS / 4;
+    size_t vlmax = __riscv_vsetvl_e8m2(groups);
+
+    while (groups) {
+        size_t vl = groups > vlmax ? vlmax : __riscv_vsetvl_e8m2(groups);
+        vuint8m2x3_t packed = __riscv_vlseg3e8_v_u8m2x3(reg_dense, vl);
+        vuint8m2_t b0 = __riscv_vget_v_u8m2x3_u8m2(packed, 0);
+        vuint8m2_t b1 = __riscv_vget_v_u8m2x3_u8m2(packed, 1);
+        vuint8m2_t b2 = __riscv_vget_v_u8m2x3_u8m2(packed, 2);
+        vuint8m2x4_t raw;
+
+        raw = __riscv_vset_v_u8m2_u8m2x4(raw, 0,
+                __riscv_vand_vx_u8m2(b0, 0x3f, vl));
+        raw = __riscv_vset_v_u8m2_u8m2x4(raw, 1,
+                __riscv_vand_vx_u8m2(__riscv_vor_vv_u8m2(
+                    __riscv_vsrl_vx_u8m2(b0, 6, vl),
+                    __riscv_vsll_vx_u8m2(b1, 2, vl), vl), 0x3f, vl));
+        raw = __riscv_vset_v_u8m2_u8m2x4(raw, 2,
+                __riscv_vand_vx_u8m2(__riscv_vor_vv_u8m2(
+                    __riscv_vsrl_vx_u8m2(b1, 4, vl),
+                    __riscv_vsll_vx_u8m2(b2, 4, vl), vl), 0x3f, vl));
+        raw = __riscv_vset_v_u8m2_u8m2x4(raw, 3,
+                __riscv_vsrl_vx_u8m2(b2, 2, vl));
+        __riscv_vsseg4e8_v_u8m2x4(reg_raw, raw, vl);
+        reg_dense += vl * 3;
+        reg_raw += vl * 4;
+        groups -= vl;
+    }
+}
+#else
+static __attribute__((noinline)) void hllDecodeDenseRvv(uint8_t *reg_raw, const uint8_t *reg_dense) {
+    size_t groups = HLL_REGISTERS / 4;
+    size_t vlmax = __riscv_vsetvl_e8m8(groups);
+
+    while (groups) {
+        size_t vl = groups > vlmax ? vlmax : __riscv_vsetvl_e8m8(groups);
+        vuint8m8_t b0 = __riscv_vlse8_v_u8m8(reg_dense, 3, vl);
+        vuint8m8_t b1 = __riscv_vlse8_v_u8m8(reg_dense + 1, 3, vl);
+        vuint8m8_t b2 = __riscv_vlse8_v_u8m8(reg_dense + 2, 3, vl);
+        vuint8m8_t value;
+
+        value = __riscv_vand_vx_u8m8(b0, 0x3f, vl);
+        __riscv_vsse8_v_u8m8(reg_raw, 4, value, vl);
+        value = __riscv_vand_vx_u8m8(__riscv_vor_vv_u8m8(
+                __riscv_vsrl_vx_u8m8(b0, 6, vl),
+                __riscv_vsll_vx_u8m8(b1, 2, vl), vl), 0x3f, vl);
+        __riscv_vsse8_v_u8m8(reg_raw + 1, 4, value, vl);
+        value = __riscv_vand_vx_u8m8(__riscv_vor_vv_u8m8(
+                __riscv_vsrl_vx_u8m8(b1, 4, vl),
+                __riscv_vsll_vx_u8m8(b2, 4, vl), vl), 0x3f, vl);
+        __riscv_vsse8_v_u8m8(reg_raw + 2, 4, value, vl);
+        __riscv_vsse8_v_u8m8(reg_raw + 3, 4,
+                __riscv_vsrl_vx_u8m8(b2, 2, vl), vl);
+        reg_dense += vl * 3;
+        reg_raw += vl * 4;
+        groups -= vl;
+    }
+}
+#endif
+#endif
+
+static void hllMergeDenseFirst(uint8_t *reg_raw, const uint8_t *reg_dense) {
+    int use_rvv = 0;
+#ifdef __riscv_vector
+    use_rvv = redisRvvUse(HLL_REGISTERS, 128);
+#endif
+    redisRvvCoverageRecord(REDIS_RVV_COVERAGE_HLL_DENSE_DECODE, HLL_REGISTERS, use_rvv);
+#ifdef __riscv_vector
+    if (use_rvv) {
+        hllDecodeDenseRvv(reg_raw, reg_dense);
+        return;
+    }
+#ifdef HAVE_AVX2
+    if (HLL_USE_AVX2) {
+        hllMergeDenseAVX2(reg_raw, reg_dense);
+        return;
+    }
+#endif
+#else
+#ifdef HAVE_AVX2
+    /* Preserve the existing x86 dispatch and its coverage bookkeeping. */
+    hllMergeDense(reg_raw, reg_dense);
+    return;
+#endif
+#ifdef HAVE_AARCH64_NEON
+    redisRvvCoverageRecord(REDIS_RVV_COVERAGE_HLL_DENSE_MERGE, HLL_REGISTERS, 0);
+    hllMergeDenseAarch64(reg_raw, reg_dense);
+    return;
+#endif
+    redisRvvCoverageRecord(REDIS_RVV_COVERAGE_HLL_DENSE_MERGE, HLL_REGISTERS, 0);
+#endif
+
+    for (int i = 0; i < HLL_REGISTERS; i++)
+        HLL_DENSE_GET_REGISTER(reg_raw[i], reg_dense, i);
+}
+
 /* Merge dense-encoded registers to raw registers array. */
 void hllMergeDense(uint8_t* reg_raw, const uint8_t* reg_dense) {
+    int use_rvv = 0;
+
+#ifdef __riscv_vector
+    use_rvv = redisRvvUse(HLL_REGISTERS, 128);
+#endif
+    redisRvvCoverageRecord(REDIS_RVV_COVERAGE_HLL_DENSE_MERGE, HLL_REGISTERS, use_rvv);
+
 #if HLL_REGISTERS == 16384 && HLL_BITS == 6
 #ifdef HAVE_AVX2
     if (HLL_USE_AVX2) {
         hllMergeDenseAVX2(reg_raw, reg_dense);
+        return;
+    }
+#endif
+#ifdef __riscv_vector
+    if (use_rvv) {
+        hllMergeDenseRvv(reg_raw, reg_dense);
         return;
     }
 #endif
@@ -1336,12 +1546,15 @@ void hllMergeDense(uint8_t* reg_raw, const uint8_t* reg_dense) {
  *
  * If the HyperLogLog is sparse and is found to be invalid, C_ERR
  * is returned, otherwise the function always succeeds. */
-int hllMerge(uint8_t *max, robj *hll) {
+int hllMerge(uint8_t *max, robj *hll, int first_dense_rvv) {
     struct hllhdr *hdr = hll->ptr;
     int i;
 
     if (hdr->encoding == HLL_DENSE) {
-        hllMergeDense(max, hdr->registers);
+        if (first_dense_rvv)
+            hllMergeDenseFirst(max, hdr->registers);
+        else
+            hllMergeDense(max, hdr->registers);
     } else {
         uint8_t *p = hll->ptr, *end = p + sdslen(hll->ptr);
         long runlen, regval;
@@ -1545,12 +1758,81 @@ void hllDenseCompressAarch64(uint8_t *reg_dense, const uint8_t *reg_raw) {
 }
 #endif
 
+#ifdef __riscv_vector
+/* Pack four raw 6-bit registers into three dense bytes. Segment loads/stores
+ * preserve the exact interleaved representation without a temporary buffer. */
+
+#if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+static __attribute__((noinline)) void hllDenseCompressRvv(uint8_t *reg_dense, const uint8_t *reg_raw) {
+    size_t groups = HLL_REGISTERS / 4;
+    size_t vlmax = __riscv_vsetvl_e8m2(groups);
+
+    while (groups) {
+        size_t vl = groups > vlmax ? vlmax : __riscv_vsetvl_e8m2(groups);
+        vuint8m2x4_t packed = __riscv_vlseg4e8_v_u8m2x4(reg_raw, vl);
+        vuint8m2_t r0 = __riscv_vget_v_u8m2x4_u8m2(packed, 0);
+        vuint8m2_t r1 = __riscv_vget_v_u8m2x4_u8m2(packed, 1);
+        vuint8m2_t r2 = __riscv_vget_v_u8m2x4_u8m2(packed, 2);
+        vuint8m2_t r3 = __riscv_vget_v_u8m2x4_u8m2(packed, 3);
+        vuint8m2x3_t densev;
+        densev = __riscv_vset_v_u8m2_u8m2x3(densev, 0,
+                __riscv_vor_vv_u8m2(r0, __riscv_vsll_vx_u8m2(r1, 6, vl), vl));
+        densev = __riscv_vset_v_u8m2_u8m2x3(densev, 1,
+                __riscv_vor_vv_u8m2(__riscv_vsrl_vx_u8m2(r1, 2, vl), __riscv_vsll_vx_u8m2(r2, 4, vl), vl));
+        densev = __riscv_vset_v_u8m2_u8m2x3(densev, 2,
+                __riscv_vor_vv_u8m2(__riscv_vsrl_vx_u8m2(r2, 4, vl), __riscv_vsll_vx_u8m2(r3, 2, vl), vl));
+        __riscv_vsseg3e8_v_u8m2x3(reg_dense, densev, vl);
+        reg_dense += vl * 3;
+        reg_raw += vl * 4;
+        groups -= vl;
+    }
+}
+#else
+static __attribute__((noinline)) void hllDenseCompressRvv(uint8_t *reg_dense, const uint8_t *reg_raw) {
+    size_t groups = HLL_REGISTERS / 4;
+    size_t vlmax = __riscv_vsetvl_e8m8(groups);
+
+    while (groups) {
+        size_t vl = groups > vlmax ? vlmax : __riscv_vsetvl_e8m8(groups);
+        vuint8m8_t r0 = __riscv_vlse8_v_u8m8(reg_raw, 4, vl);
+        vuint8m8_t r1 = __riscv_vlse8_v_u8m8(reg_raw + 1, 4, vl);
+        vuint8m8_t r2 = __riscv_vlse8_v_u8m8(reg_raw + 2, 4, vl);
+        vuint8m8_t r3 = __riscv_vlse8_v_u8m8(reg_raw + 3, 4, vl);
+        vuint8m8_t b0 = __riscv_vor_vv_u8m8(r0, __riscv_vsll_vx_u8m8(r1, 6, vl), vl);
+        vuint8m8_t b1 = __riscv_vor_vv_u8m8(__riscv_vsrl_vx_u8m8(r1, 2, vl), __riscv_vsll_vx_u8m8(r2, 4, vl), vl);
+        vuint8m8_t b2 = __riscv_vor_vv_u8m8(__riscv_vsrl_vx_u8m8(r2, 4, vl), __riscv_vsll_vx_u8m8(r3, 2, vl), vl);
+
+        __riscv_vsse8_v_u8m8(reg_dense, 3, b0, vl);
+        __riscv_vsse8_v_u8m8(reg_dense + 1, 3, b1, vl);
+        __riscv_vsse8_v_u8m8(reg_dense + 2, 3, b2, vl);
+        reg_dense += vl * 3;
+        reg_raw += vl * 4;
+        groups -= vl;
+    }
+}
+#endif
+#endif
+
 /* Compress raw registers to dense representation. */
 void hllDenseCompress(uint8_t *reg_dense, const uint8_t *reg_raw) {
+    int use_rvv = 0;
+
+#ifdef __riscv_vector
+    use_rvv = redisRvvUse(HLL_REGISTERS, 128);
+#endif
+    redisRvvCoverageRecord(REDIS_RVV_COVERAGE_HLL_DENSE_COMPRESS, HLL_REGISTERS, use_rvv);
+
 #if HLL_REGISTERS == 16384 && HLL_BITS == 6
 #ifdef HAVE_AVX2
     if (HLL_USE_AVX2) {
         hllDenseCompressAVX2(reg_dense, reg_raw);
+        return;
+    }
+#endif
+
+#ifdef __riscv_vector
+    if (use_rvv) {
+        hllDenseCompressRvv(reg_dense, reg_raw);
         return;
     }
 #endif
@@ -1599,7 +1881,7 @@ robj *createHLLObject(void) {
     /* Create the actual object. */
     o = createObject(OBJ_STRING,s);
     hdr = o->ptr;
-    memcpy(hdr->magic,"HYLL",4);
+    S2603_MEMCPY(hdr->magic,"HYLL",4);
     hdr->encoding = HLL_SPARSE;
     return o;
 }
@@ -1703,25 +1985,43 @@ void pfcountCommand(client *c) {
     if (c->argc > 2) {
         uint8_t max[HLL_HDR_SIZE+HLL_REGISTERS], *registers;
         int j;
+        int first = 1;
 
         /* Compute an HLL with M[i] = MAX(M[i]_j). */
-        memset(max,0,sizeof(max));
         hdr = (struct hllhdr*) max;
         hdr->encoding = HLL_RAW; /* Special internal-only encoding. */
         registers = max + HLL_HDR_SIZE;
         for (j = 1; j < c->argc; j++) {
+            int first_dense_rvv = 0;
             /* Check type and size. */
             kvobj *o = lookupKeyRead(c->db,c->argv[j]);
             if (o == NULL) continue; /* Assume empty HLL for non existing var.*/
             if (isHLLObjectOrReply(c,o) != C_OK) return;
 
+            /* The RVV first-dense decoder overwrites every raw register.  Do
+             * not clear the 16 KiB scratch array in that case; sparse inputs
+             * and scalar/AVX fallbacks still take the old zero-init path. */
+            if (first) {
+#ifdef __riscv_vector
+                first_dense_rvv = ((struct hllhdr*)o->ptr)->encoding == HLL_DENSE &&
+                    redisRvvUse(HLL_REGISTERS, 128);
+#endif
+                if (!first_dense_rvv)
+                    S2603_MEMSET(registers, 0, HLL_REGISTERS);
+            }
+
             /* Merge with this HLL with our 'max' HLL by setting max[i]
              * to MAX(max[i],hll[i]). */
-            if (hllMerge(registers,o) == C_ERR) {
+            if (hllMerge(registers,o,first_dense_rvv) == C_ERR) {
                 addReplyError(c,invalid_hll_err);
                 return;
             }
+            first = 0;
         }
+
+        /* No existing source leaves the scratch registers uninitialized. */
+        if (first)
+            S2603_MEMSET(registers, 0, HLL_REGISTERS);
 
         /* Compute cardinality of the resulting set. */
         addReplyLongLong(c,hllCount(hdr,NULL));
@@ -1791,18 +2091,31 @@ void pfmergeCommand(client *c) {
     uint8_t max[HLL_REGISTERS];
     struct hllhdr *hdr;
     int j;
+    int first = 1;
     int use_dense = 0; /* Use dense representation as target? */
     size_t oldsize = 0;
 
     /* Compute an HLL with M[i] = MAX(M[i]_j).
      * We store the maximum into the max array of registers. We'll write
      * it to the target variable later. */
-    memset(max,0,sizeof(max));
     for (j = 1; j < c->argc; j++) {
+        int first_dense_rvv = 0;
         /* Check type and size. */
         kvobj *o = lookupKeyRead(c->db, c->argv[j]);
         if (o == NULL) continue; /* Assume empty HLL for non existing var. */
         if (isHLLObjectOrReply(c, o) != C_OK) return;
+
+        /* A first dense source on RVV is decoded into every raw register, so
+         * its destination can stay uninitialized.  All other first sources
+         * retain the required zero baseline for MAX/sparse updates. */
+        if (first) {
+#ifdef __riscv_vector
+            first_dense_rvv = ((struct hllhdr*)o->ptr)->encoding == HLL_DENSE &&
+                redisRvvUse(HLL_REGISTERS, 128);
+#endif
+            if (!first_dense_rvv)
+                S2603_MEMSET(max, 0, sizeof(max));
+        }
 
         /* If at least one involved HLL is dense, use the dense representation
          * as target ASAP to save time and avoid the conversion step. */
@@ -1811,11 +2124,15 @@ void pfmergeCommand(client *c) {
 
         /* Merge with this HLL with our 'max' HLL by setting max[i]
          * to MAX(max[i],hll[i]). */
-        if (hllMerge(max,o) == C_ERR) {
+        if (hllMerge(max,o,first_dense_rvv) == C_ERR) {
             addReplyError(c,invalid_hll_err);
             return;
         }
+        first = 0;
     }
+
+    if (first)
+        S2603_MEMSET(max, 0, sizeof(max));
 
     /* Create / unshare the destination key's value if needed. */
     dictEntryLink link;
@@ -1925,7 +2242,7 @@ void pfselftestCommand(client *c) {
      *
      * The test is performed with both dense and sparse HLLs at the same
      * time also verifying that the computed cardinality is the same. */
-    memset(hdr->registers,0,HLL_DENSE_SIZE-HLL_HDR_SIZE);
+    S2603_MEMSET(hdr->registers,0,HLL_DENSE_SIZE-HLL_HDR_SIZE);
     o = createHLLObject();
     double relerr = 1.04/sqrt(HLL_REGISTERS);
     int64_t checkpoint = 1;
@@ -2124,4 +2441,3 @@ arityerr:
     addReplyErrorFormat(c,
         "Wrong number of arguments for the '%s' subcommand",cmd);
 }
-

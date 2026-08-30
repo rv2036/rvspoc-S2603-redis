@@ -128,7 +128,7 @@
 #define HAS_BUILTIN_PREFETCH 0
 #endif
 
-#if HAS_BUILTIN_PREFETCH
+#if HAS_BUILTIN_PREFETCH && !(defined(__riscv) && !defined(__riscv_zicbop))
 #define redis_prefetch_read(addr) __builtin_prefetch(addr, 0, 3)  /* Read with high locality */
 #define redis_prefetch_write(addr) __builtin_prefetch(addr, 1, 3) /* Write with high locality */
 #else

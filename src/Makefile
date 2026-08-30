@@ -151,6 +151,88 @@ endif
 
 FINAL_CFLAGS=$(STD) $(WARN) $(OPT) $(DEBUG) $(CFLAGS) $(REDIS_CFLAGS)
 FINAL_LDFLAGS=$(LDFLAGS) $(OPT) $(REDIS_LDFLAGS) $(DEBUG)
+# Native RISC-V Linux exposes the architected time CSR and its frequency in
+# the device tree; use that low-cost clock for command timing and fall back to
+# POSIX automatically when either is unavailable. Cross builds stay unchanged.
+ifeq ($(uname_S),Linux)
+ifneq (,$(findstring riscv,$(uname_M)))
+FINAL_CFLAGS+=-DUSE_PROCESSOR_CLOCK
+endif
+endif
+# LTO performs code generation again at link time, so target ISA/ABI flags must
+# be visible to the linker as well. Without this, RVV objects compiled with
+# -march=rv64gcv can fail in lto1 with "target specific builtin not available".
+TARGET_CODEGEN_FLAGS=$(filter -march=% -mabi=% -mcmodel=%,$(CFLAGS) $(REDIS_CFLAGS))
+FINAL_LDFLAGS+=$(TARGET_CODEGEN_FLAGS)
+REDIS_RVV_COVERAGE?=0
+ifeq ($(REDIS_RVV_COVERAGE),1)
+FINAL_CFLAGS+=-DREDIS_RVV_COVERAGE=1 -DREDIS_RVV_COVERAGE_NEEDS_RECORD=1
+REDIS_RVV_COVERAGE_OBJ=rvv_coverage.o
+endif
+
+# When -march enables the V extension, GCC may generate vector instructions
+# OUTSIDE our explicit RVV helpers:
+#   1. loop/SLP auto-vectorization (e.g. the e16 SWAR popcount it builds in
+#      bitcountCommand), and
+#   2. stringop "by-pieces" block-move expansion (vle8/vse8 pairs).
+# None of these are gated by redisRvvUse()/AT_HWCAP, so on hardware without V
+# they raise SIGILL. Verified under QEMU_CPU=rv64,v=false: bitcountCommand
+# crashes at an unconditional vsetivli e16, and a vle8/vse8 by-pieces copy
+# would crash the same way. The RVV build therefore disables compiler
+# auto-vectorization globally and forces the scalar stringop strategy whenever
+# the target march actually enables V. Explicit RVV 1.0 intrinsics are
+# unaffected (they are emitted from builtins, not from the auto-vectorizer), so
+# the resulting binary contains vector instructions ONLY inside our gated
+# helpers, and runs correctly on no-V machines through the scalar fallbacks.
+# This supersedes the earlier bitops.o-only stringop scope: the previous
+# microbench comparison (docs/config/microbench/README.md, S2603-PLAN.md 0.03)
+# measured a speed tradeoff that only matters on V hardware; the no-V contract
+# is a correctness requirement and takes precedence.
+#
+# Probe rather than pattern-match the -march string: "rv64gc" already contains
+# the letter v, and only the compiler knows whether V ended up enabled. Emit
+# the flags only when V is on; the scalar-stringop probe additionally checks
+# that this GCC accepts the option (it landed in GCC 14).
+# Kept on one line on purpose: this working tree carries CRLF makefiles, and a
+# backslash-continued $(shell ...) would leave a stray CR inside the command.
+# No LDFLAGS entry is needed: this build passes OPT=-O3 on the command line,
+# which bypasses the OPTIMIZATION variable that would add -flto, so there is no
+# link-time code generation to influence.
+RVV_TARGET_FLAGS:=$(filter -march=% -mabi=%,$(CFLAGS) $(REDIS_CFLAGS))
+RVV_NO_AUTOVEC_FLAGS:=$(shell { $(CC) $(RVV_TARGET_FLAGS) -dM -E -x c /dev/null 2>/dev/null | grep -q __riscv_vector; } && echo -fno-tree-vectorize -fno-tree-slp-vectorize)
+RVV_STRINGOP_FLAG:=$(shell { $(CC) $(RVV_TARGET_FLAGS) -dM -E -x c /dev/null 2>/dev/null | grep -q __riscv_vector; } && $(CC) $(RVV_TARGET_FLAGS) -mstringop-strategy=scalar -E -x c /dev/null >/dev/null 2>&1 && echo -mstringop-strategy=scalar)
+FINAL_CFLAGS+=$(RVV_NO_AUTOVEC_FLAGS) $(RVV_STRINGOP_FLAG)
+
+# Hybrid-march build (S2603 default): only the translation units containing
+# explicit RVV 1.0 intrinsics, the generic rvv_mem.o kernels, and rvv_coverage.o
+# are compiled with -march=rv64gcv; every other object uses the scalar march.
+# This is the only reliable way to keep vector instructions out of non-helper
+# code: GCC 14's by-pieces/constructor vector expansion for local
+# zero-initialized structs bypasses both -mstringop-strategy and
+# -fno-tree-vectorize (verified on GCC 14.2.0 with a dictCmpCache-shaped
+# struct: vsetivli e8,mf2 + vmv.v.i + vse8.v appear even with scalar/libcall
+# strategy, -fno-builtin and -fno-inline-stringops).
+# Inside the rv64gcv objects, the same GCC 14.2 setmem/constructor expansion
+# also hits `= {0}` local arrays; the only reliable fix verified on GCC 14.2
+# is explicit memset() calls plus -fno-builtin (which forces a libcall and
+# cannot be re-vectorized). The source files therefore use explicit memset()
+# for every zero-initialized local buffer, and these objects carry
+# -fno-builtin below.
+# Set S2603_RVV_OBJ_MARCH=1 to enable; the harness sets it for the rvv
+# variant only (that variant's global march is rv64gc). These objects
+# additionally disable auto-vectorization and, when supported, use scalar
+# stringop, so the only vector instructions in the whole binary are the gated
+# intrinsics themselves.
+S2603_RVV_HELPER_OBJS = rvv_resp.o rvv_mem.o bitops.o lzf_c.o hyperloglog.o hnsw_rvv.o rvv_coverage.o
+ifneq ($(strip $(S2603_RVV_OBJ_MARCH)),)
+RVV_OBJ_TARGET_FLAGS = -march=rv64gcv -mabi=lp64d
+RVV_OBJ_STRINGOP_FLAG := $(shell { $(CC) $(RVV_OBJ_TARGET_FLAGS) -dM -E -x c /dev/null 2>/dev/null | grep -q __riscv_vector; } && $(CC) $(RVV_OBJ_TARGET_FLAGS) -mstringop-strategy=scalar -E -x c /dev/null >/dev/null 2>&1 && echo -mstringop-strategy=scalar)
+$(S2603_RVV_HELPER_OBJS): FINAL_CFLAGS += $(RVV_OBJ_TARGET_FLAGS) -fno-tree-vectorize -fno-tree-slp-vectorize $(RVV_OBJ_STRINGOP_FLAG) -fno-builtin
+# Core server translation units stay on the scalar march in the hybrid build.
+# Their S2603_MEM* calls dispatch to the RVV helper objects through this macro;
+# keeping the callers scalar avoids leaking V instructions into unrelated code.
+FINAL_CFLAGS += -DS2603_RVV_DISPATCH=1
+endif
 FINAL_LIBS=-lm
 DEBUG=-g -ggdb
 
@@ -341,7 +423,7 @@ endif
 
 ifneq ($(SKIP_VEC_SETS),yes)
 	vpath %.c ../modules/vector-sets
-	REDIS_VEC_SETS_OBJ=hnsw.o vset.o vset_config.o
+	REDIS_VEC_SETS_OBJ=hnsw.o hnsw_rvv.o vset.o vset_config.o
 	FINAL_CFLAGS+=-DINCLUDE_VEC_SETS=1
 endif
 
@@ -384,11 +466,11 @@ endif
 
 REDIS_SERVER_NAME=redis-server$(PROG_SUFFIX)
 REDIS_SENTINEL_NAME=redis-sentinel$(PROG_SUFFIX)
-REDIS_SERVER_OBJ=threads_mngr.o memory_prefetch.o adlist.o quicklist.o ae.o anet.o dict.o ebuckets.o eventnotifier.o iothread.o mstr.o entry.o kvstore.o fwtree.o estore.o server.o sds.o zmalloc.o lzf_c.o lzf_d.o pqsort.o zipmap.o sha1.o ziplist.o release.o networking.o util.o object.o db.o replication.o rdb.o t_string.o t_list.o t_set.o t_zset.o t_hash.o t_array.o sparsearray.o config.o aof.o pubsub.o multi.o debug.o sort.o intset.o syncio.o cluster.o cluster_asm.o cluster_legacy.o cluster_slot_stats.o crc16.o endianconv.o slowlog.o eval.o bio.o rio.o rand.o memtest.o syscheck.o crcspeed.o crccombine.o crc64.o bitops.o sentinel.o notify.o setproctitle.o blocked.o hyperloglog.o latency.o sparkline.o redis-check-rdb.o redis-check-aof.o geo.o lazyfree.o module.o evict.o expire.o geohash.o geohash_helper.o childinfo.o defrag.o siphash.o rax.o t_stream.o listpack.o localtime.o lolwut.o lolwut5.o lolwut6.o lolwut8.o acl.o tracking.o socket.o tls.o sha256.o timeout.o setcpuaffinity.o monotonic.o mt19937-64.o resp_parser.o call_reply.o script_lua.o script.o functions.o function_lua.o commands.o strl.o connection.o unix.o logreqres.o keymeta.o chk.o hotkeys.o gcra.o vector.o fast_float_strtod.o
+REDIS_SERVER_OBJ=threads_mngr.o memory_prefetch.o adlist.o quicklist.o ae.o anet.o dict.o ebuckets.o eventnotifier.o iothread.o mstr.o entry.o kvstore.o fwtree.o estore.o server.o sds.o zmalloc.o lzf_c.o lzf_d.o pqsort.o zipmap.o sha1.o ziplist.o release.o networking.o rvv_resp.o rvv_mem.o util.o object.o db.o replication.o rdb.o t_string.o t_list.o t_set.o t_zset.o t_hash.o t_array.o sparsearray.o config.o aof.o pubsub.o multi.o debug.o sort.o intset.o syncio.o cluster.o cluster_asm.o cluster_legacy.o cluster_slot_stats.o crc16.o endianconv.o slowlog.o eval.o bio.o rio.o rand.o memtest.o syscheck.o crcspeed.o crccombine.o crc64.o bitops.o sentinel.o notify.o setproctitle.o blocked.o hyperloglog.o latency.o sparkline.o redis-check-rdb.o redis-check-aof.o geo.o lazyfree.o module.o evict.o expire.o geohash.o geohash_helper.o childinfo.o defrag.o siphash.o rax.o t_stream.o listpack.o localtime.o lolwut.o lolwut5.o lolwut6.o lolwut8.o acl.o tracking.o socket.o tls.o sha256.o timeout.o setcpuaffinity.o monotonic.o mt19937-64.o resp_parser.o call_reply.o script_lua.o script.o functions.o function_lua.o commands.o strl.o connection.o unix.o logreqres.o keymeta.o chk.o hotkeys.o gcra.o vector.o fast_float_strtod.o $(REDIS_RVV_COVERAGE_OBJ)
 REDIS_CLI_NAME=redis-cli$(PROG_SUFFIX)
-REDIS_CLI_OBJ=anet.o adlist.o dict.o redis-cli.o zmalloc.o release.o ae.o redisassert.o crcspeed.o crccombine.o crc64.o siphash.o crc16.o monotonic.o cli_common.o mt19937-64.o strl.o cli_commands.o
+REDIS_CLI_OBJ=anet.o adlist.o dict.o rvv_mem.o redis-cli.o zmalloc.o release.o ae.o redisassert.o crcspeed.o crccombine.o crc64.o siphash.o crc16.o monotonic.o cli_common.o mt19937-64.o strl.o cli_commands.o
 REDIS_BENCHMARK_NAME=redis-benchmark$(PROG_SUFFIX)
-REDIS_BENCHMARK_OBJ=ae.o anet.o redis-benchmark.o adlist.o dict.o zmalloc.o redisassert.o release.o crcspeed.o crccombine.o crc64.o siphash.o crc16.o monotonic.o cli_common.o mt19937-64.o strl.o
+REDIS_BENCHMARK_OBJ=ae.o anet.o redis-benchmark.o adlist.o dict.o rvv_mem.o zmalloc.o redisassert.o release.o crcspeed.o crccombine.o crc64.o siphash.o crc16.o monotonic.o cli_common.o mt19937-64.o strl.o
 REDIS_CHECK_RDB_NAME=redis-check-rdb$(PROG_SUFFIX)
 REDIS_CHECK_AOF_NAME=redis-check-aof$(PROG_SUFFIX)
 ALL_SOURCES=$(sort $(patsubst %.o,%.c,$(REDIS_SERVER_OBJ) $(REDIS_VEC_SETS_OBJ) $(REDIS_CLI_OBJ) $(REDIS_BENCHMARK_OBJ)))

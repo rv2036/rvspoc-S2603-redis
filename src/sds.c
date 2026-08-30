@@ -18,6 +18,7 @@
 #include <limits.h>
 #include "redisassert.h"
 #include "sds.h"
+#include "rvv_mem.h"
 #include "sdsalloc.h"
 #include "util.h"
 
@@ -184,9 +185,9 @@ sds sdsnewplacement(char *buf, size_t bufsize, char type, const char *init, size
     if (init == SDS_NOINIT)
         init = NULL;
     else if (!init)
-        memset(s, 0, initlen);
+        S2603_MEMSET(s, 0, initlen);
     else if (initlen) 
-        memcpy(s, init, initlen);
+        S2603_MEMCPY(s, init, initlen);
 
     s[initlen] = '\0';
     return s;
@@ -313,7 +314,7 @@ sds _sdsMakeRoomFor(sds s, size_t addlen, int greedy) {
         if (newsh == NULL) return NULL;
         s = (char*)newsh + hdrlen;
         if (adjustTypeIfNeeded(&type, &hdrlen, bufsize)) {
-            memmove((char *)newsh + hdrlen, s, len + 1);
+            S2603_MEMMOVE((char *)newsh + hdrlen, s, len + 1);
             s = (char *)newsh + hdrlen;
             s[-1] = type;
             sdssetlen(s, len);
@@ -324,7 +325,7 @@ sds _sdsMakeRoomFor(sds s, size_t addlen, int greedy) {
         newsh = s_malloc_usable(hdrlen + newlen + 1, &bufsize);
         if (newsh == NULL) return NULL;
         adjustTypeIfNeeded(&type, &hdrlen, bufsize);
-        memcpy((char*)newsh+hdrlen, s, len+1);
+        S2603_MEMCPY((char*)newsh+hdrlen, s, len+1);
         s_free(sh);
         s = (char*)newsh+hdrlen;
         s[-1] = type;
@@ -414,7 +415,7 @@ sds sdsResize(sds s, size_t size, int would_regrow) {
             s = (char *)newsh + oldhdrlen;
 
             if (adjustTypeIfNeeded(&oldtype, &oldhdrlen, bufsize)) {
-                memmove((char *)newsh + oldhdrlen, s, len + 1);
+                S2603_MEMMOVE((char *)newsh + oldhdrlen, s, len + 1);
                 s = (char *)newsh + oldhdrlen;
                 s[-1] = oldtype;
                 sdssetlen(s, len);
@@ -426,7 +427,7 @@ sds sdsResize(sds s, size_t size, int would_regrow) {
         newsh = s_malloc_usable(newlen, &bufsize);
         if (newsh == NULL) return NULL;
         adjustTypeIfNeeded(&type, &hdrlen, bufsize);
-        memcpy((char *)newsh + hdrlen, s, len + 1);
+        S2603_MEMCPY((char *)newsh + hdrlen, s, len + 1);
         s_free(sh);
         s = (char *)newsh + hdrlen;
         s[-1] = type;
@@ -521,7 +522,7 @@ sds sdsgrowzero(sds s, size_t len) {
     if (s == NULL) return NULL;
 
     /* Make sure added region doesn't contain garbage */
-    memset(s+curlen,0,(len-curlen+1)); /* also set trailing \0 byte */
+    S2603_MEMSET(s+curlen,0,(len-curlen+1)); /* also set trailing \0 byte */
     sdssetlen(s, len);
     return s;
 }
@@ -536,7 +537,7 @@ sds sdscatlen(sds s, const void *t, size_t len) {
 
     s = sdsMakeRoomFor(s,len);
     if (s == NULL) return NULL;
-    memcpy(s+curlen, t, len);
+    S2603_MEMCPY(s+curlen, t, len);
     sdssetlen(s, curlen+len);
     s[curlen+len] = '\0';
     return s;
@@ -565,7 +566,7 @@ sds sdscpylen(sds s, const char *t, size_t len) {
         s = sdsMakeRoomFor(s,len-sdslen(s));
         if (s == NULL) return NULL;
     }
-    memcpy(s, t, len);
+    S2603_MEMCPY(s, t, len);
     s[len] = '\0';
     sdssetlen(s, len);
     return s;
@@ -708,7 +709,7 @@ sds sdscatfmt(sds s, char const *fmt, ...) {
                 if (sdsavail(s) < l) {
                     s = sdsMakeRoomFor(s,l);
                 }
-                memcpy(s+i,str,l);
+                S2603_MEMCPY(s+i,str,l);
                 sdsinclen(s,l);
                 i += l;
                 break;
@@ -724,7 +725,7 @@ sds sdscatfmt(sds s, char const *fmt, ...) {
                     if (sdsavail(s) < l) {
                         s = sdsMakeRoomFor(s,l);
                     }
-                    memcpy(s+i,buf,l);
+                    S2603_MEMCPY(s+i,buf,l);
                     sdsinclen(s,l);
                     i += l;
                 }
@@ -741,7 +742,7 @@ sds sdscatfmt(sds s, char const *fmt, ...) {
                     if (sdsavail(s) < l) {
                         s = sdsMakeRoomFor(s,l);
                     }
-                    memcpy(s+i,buf,l);
+                    S2603_MEMCPY(s+i,buf,l);
                     sdsinclen(s,l);
                     i += l;
                 }
@@ -789,7 +790,7 @@ sds sdstrim(sds s, const char *cset) {
     while(sp <= end && strchr(cset, *sp)) sp++;
     while(ep > sp && strchr(cset, *ep)) ep--;
     len = (ep-sp)+1;
-    if (s != sp) memmove(s, sp, len);
+    if (s != sp) S2603_MEMMOVE(s, sp, len);
     s[len] = '\0';
     sdssetlen(s,len);
     return s;
@@ -805,7 +806,7 @@ void sdssubstr(sds s, size_t start, size_t len) {
     if (len > oldlen-start) len = oldlen-start;
 
     /* Move the data */
-    if (len) memmove(s, s+start, len);
+    if (len) S2603_MEMMOVE(s, s+start, len);
     s[len] = 0;
     sdssetlen(s,len);
 }
@@ -856,7 +857,7 @@ void sdstoupper(sds s) {
     for (j = 0; j < len; j++) s[j] = toupper(s[j]);
 }
 
-/* Compare two sds strings s1 and s2 with memcmp().
+/* Compare two sds strings s1 and s2 with S2603_MEMCMP().
  *
  * Return value:
  *
@@ -874,7 +875,7 @@ int sdscmp(const sds s1, const sds s2) {
     l1 = sdslen(s1);
     l2 = sdslen(s2);
     minlen = (l1 < l2) ? l1 : l2;
-    cmp = memcmp(s1,s2,minlen);
+    cmp = S2603_MEMCMP(s1,s2,minlen);
     if (cmp == 0) return l1>l2? 1: (l1<l2? -1: 0);
     return cmp;
 }
@@ -918,7 +919,7 @@ sds *sdssplitlen(const char *s, ssize_t len, const char *sep, int seplen, int *c
             tokens = newtokens;
         }
         /* search the separator */
-        if ((seplen == 1 && *(s+j) == sep[0]) || (memcmp(s+j,sep,seplen) == 0)) {
+        if ((seplen == 1 && *(s+j) == sep[0]) || (S2603_MEMCMP(s+j,sep,seplen) == 0)) {
             tokens[elements] = sdsnewlen(s+start,j-start);
             if (tokens[elements] == NULL) goto cleanup;
             elements++;
@@ -1303,35 +1304,35 @@ int sdsTest(int argc, char **argv, int flags) {
         sds x = sdsnew("foo"), y;
 
         test_cond("Create a string and obtain the length",
-            sdslen(x) == 3 && memcmp(x,"foo\0",4) == 0);
+            sdslen(x) == 3 && S2603_MEMCMP(x,"foo\0",4) == 0);
 
         sdsfree(x);
         x = sdsnewlen("foo",2);
         test_cond("Create a string with specified length",
-            sdslen(x) == 2 && memcmp(x,"fo\0",3) == 0);
+            sdslen(x) == 2 && S2603_MEMCMP(x,"fo\0",3) == 0);
 
         x = sdscat(x,"bar");
         test_cond("Strings concatenation",
-            sdslen(x) == 5 && memcmp(x,"fobar\0",6) == 0);
+            sdslen(x) == 5 && S2603_MEMCMP(x,"fobar\0",6) == 0);
 
         x = sdscpy(x,"a");
         test_cond("sdscpy() against an originally longer string",
-            sdslen(x) == 1 && memcmp(x,"a\0",2) == 0);
+            sdslen(x) == 1 && S2603_MEMCMP(x,"a\0",2) == 0);
 
         x = sdscpy(x,"xyzxxxxxxxxxxyyyyyyyyyykkkkkkkkkk");
         test_cond("sdscpy() against an originally shorter string",
             sdslen(x) == 33 &&
-            memcmp(x,"xyzxxxxxxxxxxyyyyyyyyyykkkkkkkkkk\0",33) == 0);
+            S2603_MEMCMP(x,"xyzxxxxxxxxxxyyyyyyyyyykkkkkkkkkk\0",33) == 0);
 
         sdsfree(x);
         x = sdscatprintf(sdsempty(),"%d",123);
         test_cond("sdscatprintf() seems working in the base case",
-            sdslen(x) == 3 && memcmp(x,"123\0",4) == 0);
+            sdslen(x) == 3 && S2603_MEMCMP(x,"123\0",4) == 0);
 
         sdsfree(x);
         x = sdscatprintf(sdsempty(),"a%cb",0);
         test_cond("sdscatprintf() seems working with \\0 inside of result",
-            sdslen(x) == 3 && memcmp(x,"a\0""b\0",4) == 0);
+            sdslen(x) == 3 && S2603_MEMCMP(x,"a\0""b\0",4) == 0);
 
         {
             sdsfree(x);
@@ -1341,7 +1342,7 @@ int sdsTest(int argc, char **argv, int flags) {
             }
             x = sdscatprintf(sdsempty(),"%0*d",(int)sizeof(etalon),0);
             test_cond("sdscatprintf() can print 1MB",
-                sdslen(x) == sizeof(etalon) && memcmp(x,etalon,sizeof(etalon)) == 0);
+                sdslen(x) == sizeof(etalon) && S2603_MEMCMP(x,etalon,sizeof(etalon)) == 0);
         }
 
         sdsfree(x);
@@ -1349,7 +1350,7 @@ int sdsTest(int argc, char **argv, int flags) {
         x = sdscatfmt(x, "Hello %s World %I,%I--", "Hi!", LLONG_MIN,LLONG_MAX);
         test_cond("sdscatfmt() seems working in the base case",
             sdslen(x) == 60 &&
-            memcmp(x,"--Hello Hi! World -9223372036854775808,"
+            S2603_MEMCMP(x,"--Hello Hi! World -9223372036854775808,"
                      "9223372036854775807--",60) == 0);
         printf("[%s]\n",x);
 
@@ -1358,7 +1359,7 @@ int sdsTest(int argc, char **argv, int flags) {
         x = sdscatfmt(x, "%u,%U--", UINT_MAX, ULLONG_MAX);
         test_cond("sdscatfmt() seems working with unsigned numbers",
             sdslen(x) == 35 &&
-            memcmp(x,"--4294967295,18446744073709551615--",35) == 0);
+            S2603_MEMCMP(x,"--4294967295,18446744073709551615--",35) == 0);
 
         sdsfree(x);
         x = sdsnew(" x ");
@@ -1376,54 +1377,54 @@ int sdsTest(int argc, char **argv, int flags) {
         x = sdsnew("xxciaoyyy");
         sdstrim(x,"xy");
         test_cond("sdstrim() correctly trims characters",
-            sdslen(x) == 4 && memcmp(x,"ciao\0",5) == 0);
+            sdslen(x) == 4 && S2603_MEMCMP(x,"ciao\0",5) == 0);
 
         y = sdsdup(x);
         sdsrange(y,1,1);
         test_cond("sdsrange(...,1,1)",
-            sdslen(y) == 1 && memcmp(y,"i\0",2) == 0);
+            sdslen(y) == 1 && S2603_MEMCMP(y,"i\0",2) == 0);
 
         sdsfree(y);
         y = sdsdup(x);
         sdsrange(y,1,-1);
         test_cond("sdsrange(...,1,-1)",
-            sdslen(y) == 3 && memcmp(y,"iao\0",4) == 0);
+            sdslen(y) == 3 && S2603_MEMCMP(y,"iao\0",4) == 0);
 
         sdsfree(y);
         y = sdsdup(x);
         sdsrange(y,-2,-1);
         test_cond("sdsrange(...,-2,-1)",
-            sdslen(y) == 2 && memcmp(y,"ao\0",3) == 0);
+            sdslen(y) == 2 && S2603_MEMCMP(y,"ao\0",3) == 0);
 
         sdsfree(y);
         y = sdsdup(x);
         sdsrange(y,2,1);
         test_cond("sdsrange(...,2,1)",
-            sdslen(y) == 0 && memcmp(y,"\0",1) == 0);
+            sdslen(y) == 0 && S2603_MEMCMP(y,"\0",1) == 0);
 
         sdsfree(y);
         y = sdsdup(x);
         sdsrange(y,1,100);
         test_cond("sdsrange(...,1,100)",
-            sdslen(y) == 3 && memcmp(y,"iao\0",4) == 0);
+            sdslen(y) == 3 && S2603_MEMCMP(y,"iao\0",4) == 0);
 
         sdsfree(y);
         y = sdsdup(x);
         sdsrange(y,100,100);
         test_cond("sdsrange(...,100,100)",
-            sdslen(y) == 0 && memcmp(y,"\0",1) == 0);
+            sdslen(y) == 0 && S2603_MEMCMP(y,"\0",1) == 0);
 
         sdsfree(y);
         y = sdsdup(x);
         sdsrange(y,4,6);
         test_cond("sdsrange(...,4,6)",
-            sdslen(y) == 0 && memcmp(y,"\0",1) == 0);
+            sdslen(y) == 0 && S2603_MEMCMP(y,"\0",1) == 0);
 
         sdsfree(y);
         y = sdsdup(x);
         sdsrange(y,3,6);
         test_cond("sdsrange(...,3,6)",
-            sdslen(y) == 1 && memcmp(y,"o\0",2) == 0);
+            sdslen(y) == 1 && S2603_MEMCMP(y,"o\0",2) == 0);
 
         sdsfree(y);
         sdsfree(x);
@@ -1448,7 +1449,7 @@ int sdsTest(int argc, char **argv, int flags) {
         x = sdsnewlen("\a\n\0foo\r",7);
         y = sdscatrepr(sdsempty(),x,sdslen(x));
         test_cond("sdscatrepr(...data...)",
-            memcmp(y,"\"\\a\\n\\x00foo\\r\"",15) == 0);
+            S2603_MEMCMP(y,"\"\\a\\n\\x00foo\\r\"",15) == 0);
 
         {
             unsigned int oldfree;
@@ -1481,7 +1482,7 @@ int sdsTest(int argc, char **argv, int flags) {
                 sdsIncrLen(x,step);
             }
             test_cond("sdsMakeRoomFor() content",
-                memcmp("0ABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJ",x,101) == 0);
+                S2603_MEMCMP("0ABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJABCDEFGHIJ",x,101) == 0);
             test_cond("sdsMakeRoomFor() final length",sdslen(x)==101);
 
             sdsfree(x);
@@ -1490,7 +1491,7 @@ int sdsTest(int argc, char **argv, int flags) {
         /* Simple template */
         x = sdstemplate("v1={variable1} v2={variable2}", sdsTestTemplateCallback, NULL);
         test_cond("sdstemplate() normal flow",
-                  memcmp(x,"v1=value1 v2=value2",19) == 0);
+                  S2603_MEMCMP(x,"v1=value1 v2=value2",19) == 0);
         sdsfree(x);
 
         /* Template with callback error */
@@ -1508,7 +1509,7 @@ int sdsTest(int argc, char **argv, int flags) {
         /* Template with quoting */
         x = sdstemplate("v1={{{variable1}} {{} v2={variable2}", sdsTestTemplateCallback, NULL);
         test_cond("sdstemplate() with quoting",
-                  memcmp(x,"v1={value1} {} v2=value2",24) == 0);
+                  S2603_MEMCMP(x,"v1={value1} {} v2=value2",24) == 0);
         sdsfree(x);
 
         /* Test sdsresize - extend */

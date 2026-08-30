@@ -25,6 +25,9 @@
 #include <stddef.h>
 
 #include "dict.h"
+#include "sds.h"
+#include "object.h"
+#include "rvv_mem.h"
 #include "zmalloc.h"
 #include "redisassert.h"
 #include "monotonic.h"
@@ -94,7 +97,33 @@ static inline keyCmpFunc dictGetCmpFunc(dict *d) {
     return dictDefaultCompare;
 }
 
+static inline int dictIsKvobjDict(const dict *d) {
+    return d->type->stored_key_is_kvobj;
+}
+
+static inline sds dictKvobjStoredKey(const void *stored) {
+    const unsigned char *data = (const unsigned char *)((const kvobj *)stored + 1);
+    return (sds)(data + 1 + *data);
+}
+
+static inline size_t dictKvobjStoredKeyLen(sds key) {
+    const unsigned char flags = (unsigned char)key[-1];
+    return likely((flags & SDS_TYPE_MASK) == SDS_TYPE_5)
+        ? (flags >> SDS_TYPE_BITS) : sdslen(key);
+}
+
+static inline int dictKvobjKeyEqual(const void *key, size_t keylen,
+                                    const void *stored) {
+    sds visited = dictKvobjStoredKey(stored);
+    return key == visited ||
+           (keylen == dictKvobjStoredKeyLen(visited) &&
+            S2603_MEMCMP(key, visited, keylen) == 0);
+}
+
 static const void *dictStoredKey2Key(dict *d, const void *key __stored_key) {
+    /* The two DB kvstores embed the SDS key immediately after kvobj.  Their
+     * callback is hot on every lookup; decode the stable layout inline. */
+    if (likely(dictIsKvobjDict(d))) return dictKvobjStoredKey(key);
     return (d->type->keyFromStoredKey) ? d->type->keyFromStoredKey(key) : key;
 }
 
@@ -103,7 +132,7 @@ static const void *dictStoredKey2Key(dict *d, const void *key __stored_key) {
 static uint8_t dict_hash_function_seed[16];
 
 void dictSetHashFunctionSeed(uint8_t *seed) {
-    memcpy(dict_hash_function_seed,seed,sizeof(dict_hash_function_seed));
+    S2603_MEMCPY(dict_hash_function_seed,seed,sizeof(dict_hash_function_seed));
 }
 
 /* The default hashing function uses SipHash implementation
@@ -200,7 +229,7 @@ dict *dictCreate(dictType *type)
     size_t metasize = type->dictMetadataBytes ? type->dictMetadataBytes(NULL) : 0;
     dict *d = zmalloc(sizeof(*d)+metasize);
     if (metasize > 0) {
-        memset(dictMetadata(d), 0, metasize);
+        S2603_MEMSET(dictMetadata(d), 0, metasize);
     }
     _dictInit(d,type);
     return d;
@@ -214,7 +243,7 @@ void dictTypeAddMeta(dict **d, dictType *typeWithMeta) {
     /* Ignore 'dictMetadataBytes' and 'onDictRelease' in comparison */
     toCmp.dictMetadataBytes = (*d)->type->dictMetadataBytes;
     toCmp.onDictRelease = (*d)->type->onDictRelease;
-    assert(memcmp((*d)->type, &toCmp, sizeof(dictType)) == 0); /* The rest of the dictType fields must be the same */
+    assert(S2603_MEMCMP((*d)->type, &toCmp, sizeof(dictType)) == 0); /* The rest of the dictType fields must be the same */
 
     *d = zrealloc(*d, sizeof(dict) + typeWithMeta->dictMetadataBytes(*d));
     (*d)->type = typeWithMeta;
@@ -624,11 +653,13 @@ static dictEntry *dictGenericDelete(dict *d, const void *key, int nofree) {
     uint64_t h, idx;
     dictEntry *he, *prevHe;
     int table;
+    const int kvobj_dict = dictIsKvobjDict(d);
+    const size_t keylen = kvobj_dict ? sdslen((sds)key) : 0;
 
     /* dict is empty */
     if (dictSize(d) == 0) return NULL;
 
-    h = dictGetHash(d, key);
+    h = kvobj_dict ? dictGenHashFunction(key, keylen) : dictGetHash(d, key);
     idx = h & DICTHT_SIZE_MASK(d->ht_size_exp[0]);
 
     /* Rehash the hash table if needed */
@@ -642,8 +673,14 @@ static dictEntry *dictGenericDelete(dict *d, const void *key, int nofree) {
         he = d->ht_table[table][idx];
         prevHe = NULL;
         while(he) {
-            const void *he_key = dictStoredKey2Key(d, dictGetKey(he));
-            if (key == he_key || cmpFunc(&cmpCache, key, he_key)) {
+            int match;
+            if (likely(kvobj_dict)) {
+                match = dictKvobjKeyEqual(key, keylen, dictGetKey(he));
+            } else {
+                const void *he_key = dictStoredKey2Key(d, dictGetKey(he));
+                match = key == he_key || cmpFunc(&cmpCache, key, he_key);
+            }
+            if (match) {
                 /* Unlink the element from the list */
                 if (prevHe)
                     dictSetNext(prevHe, dictGetNext(he));
@@ -752,14 +789,11 @@ void dictRelease(dict *d)
     zfree(d);
 }
 
-/* Finds a given key. Like dictFindLink(), yet search bucket even if dict is empty. 
- * 
+/* Finds a given key. Like dictFindLink(), yet search bucket even if dict is empty.
  * Returns dictEntryLink reference if found. Otherwise, return NULL.
- * 
  * bucket - return pointer to bucket that the key was mapped. unless dict is empty.
  */
 static dictEntryLink dictFindLinkInternal(dict *d, const void *key, dictEntryLink *bucket) {
-    dictCmpCache cmpCache = {0};
     dictEntryLink link;
     uint64_t idx;
     int table;
@@ -768,28 +802,68 @@ static dictEntryLink dictFindLinkInternal(dict *d, const void *key, dictEntryLin
         *bucket = NULL;
     } else {
         /* If dict is empty and no need to find bucket, return NULL */
-        if (dictSize(d) == 0) return NULL; 
+        if (dictSize(d) == 0) return NULL;
     }
 
-    const uint64_t hash = dictGetHash(d, key);
+    const int kvobj_dict = dictIsKvobjDict(d);
+    const int command_dict = d->type->force_full_rehash;
+    size_t keylen = 0;
+    uint64_t hash;
+    if (likely(kvobj_dict)) {
+        keylen = sdslen((sds)key);
+        hash = dictGenHashFunction(key, keylen);
+    } else if (command_dict) {
+        keylen = sdslen((sds)key);
+        hash = dictGenCaseHashFunction(key, keylen);
+    } else {
+        hash = dictGetHash(d, key);
+    }
     idx = hash & DICTHT_SIZE_MASK(d->ht_size_exp[0]);
-    keyCmpFunc cmpFunc = dictGetCmpFunc(d);
 
     /* Rehash the hash table if needed */
     _dictRehashStepIfNeeded(d,idx);
 
-    int tables = (dictIsRehashing(d)) ? 2 : 1;
-    for (table = 0; table < tables; table++) {
+    if (likely(!dictIsRehashing(d))) {
+        /* The normal lookup path has one table; avoid the rehash checks. */
+        idx = hash & DICTHT_SIZE_MASK(d->ht_size_exp[0]);
+        link = &(d->ht_table[0][idx]);
+        if (bucket) *bucket = link;
+        if (likely(kvobj_dict)) {
+            while (link && *link) {
+                if (dictKvobjKeyEqual(key, keylen, dictGetKey(*link)))
+                    return link;
+                link = dictGetNextLink(*link);
+            }
+        } else {
+            dictCmpCache cmpCache = {0};
+            keyCmpFunc cmpFunc = dictGetCmpFunc(d);
+            while (link && *link) {
+                const void *visitedKey = dictStoredKey2Key(d, dictGetKey(*link));
+                if (key == visitedKey || cmpFunc(&cmpCache, key, visitedKey))
+                    return link;
+                link = dictGetNextLink(*link);
+            }
+        }
+        return NULL;
+    }
+
+    dictCmpCache cmpCache = {0};
+    keyCmpFunc cmpFunc = dictGetCmpFunc(d);
+    for (table = 0; table < 2; table++) {
         if (table == 0 && (long)idx < d->rehashidx) continue;
         idx = hash & DICTHT_SIZE_MASK(d->ht_size_exp[table]);
 
         link = &(d->ht_table[table][idx]);
         if (bucket) *bucket = link;
         while(link && *link) {
-            const void *visitedKey = dictStoredKey2Key(d, dictGetKey(*link));
-
-            if (key == visitedKey || cmpFunc( &cmpCache, key, visitedKey))                
-                return link;
+            if (likely(kvobj_dict)) {
+                if (dictKvobjKeyEqual(key, keylen, dictGetKey(*link)))
+                    return link;
+            } else {
+                const void *visitedKey = dictStoredKey2Key(d, dictGetKey(*link));
+                if (key == visitedKey || cmpFunc(&cmpCache, key, visitedKey))
+                    return link;
+            }
 
             link = dictGetNextLink(*link);
         }
@@ -859,7 +933,6 @@ dictEntryLink dictFindLink(dict *d, const void *key, dictEntryLink *bucket) {
     if (bucket) *bucket = NULL;
     if (unlikely(dictSize(d) == 0))
         return NULL;
-    
     return dictFindLinkInternal(d, key, bucket);
 }
 
@@ -940,11 +1013,13 @@ void *dictFetchValue(dict *d, const void *key) {
 dictEntryLink dictTwoPhaseUnlinkFind(dict *d, const void *key, int *table_index) {
     dictCmpCache cmpCache = {0};
     uint64_t h, idx, table;
+    const int kvobj_dict = dictIsKvobjDict(d);
+    const size_t keylen = kvobj_dict ? sdslen((sds)key) : 0;
 
     if (dictSize(d) == 0) return NULL; /* dict is empty */
     if (dictIsRehashing(d)) _dictRehashStep(d);
 
-    h = dictGetHash(d, key);    
+    h = kvobj_dict ? dictGenHashFunction(key, keylen) : dictGetHash(d, key);
     keyCmpFunc cmpFunc = dictGetCmpFunc(d);
 
     for (table = 0; table <= 1; table++) {
@@ -952,8 +1027,14 @@ dictEntryLink dictTwoPhaseUnlinkFind(dict *d, const void *key, int *table_index)
         if (table == 0 && (long)idx < d->rehashidx) continue;
         dictEntry **ref = &d->ht_table[table][idx];
         while (ref && *ref) {
-            const void *de_key = dictStoredKey2Key(d, dictGetKey(*ref));
-            if (key == de_key || cmpFunc(&cmpCache, key, de_key)) {
+            int match;
+            if (likely(kvobj_dict)) {
+                match = dictKvobjKeyEqual(key, keylen, dictGetKey(*ref));
+            } else {
+                const void *de_key = dictStoredKey2Key(d, dictGetKey(*ref));
+                match = key == de_key || cmpFunc(&cmpCache, key, de_key);
+            }
+            if (match) {
                 *table_index = table;
                 dictPauseRehashing(d);
                 return ref;
@@ -1703,7 +1784,7 @@ static void _dictShrinkIfNeeded(dict *d)
 }
 
 static void _dictRehashStepIfNeeded(dict *d, uint64_t visitedIdx) {
-    if ((!dictIsRehashing(d)) || (d->pauserehash != 0))
+    if (likely(!dictIsRehashing(d)) || (d->pauserehash != 0))
         return;
     /* rehashing not in progress if rehashidx == -1 */
     if ((long)visitedIdx >= d->rehashidx && d->ht_table[0][visitedIdx]) {
@@ -1732,9 +1813,20 @@ static signed char _dictNextExp(unsigned long size)
  * 'existing' entry pointer is populated, if provided. */
 dictEntryLink dictFindLinkForInsert(dict *d, const void *key, dictEntry **existing) {
     unsigned long idx, table;
-    dictCmpCache cmpCache = {0};
     dictEntry *he;
-    uint64_t hash = dictGetHash(d, key);
+    const int kvobj_dict = dictIsKvobjDict(d);
+    const int command_dict = d->type->force_full_rehash;
+    size_t keylen = 0;
+    uint64_t hash;
+    if (likely(kvobj_dict)) {
+        keylen = sdslen((sds)key);
+        hash = dictGenHashFunction(key, keylen);
+    } else if (command_dict) {
+        keylen = sdslen((sds)key);
+        hash = dictGenCaseHashFunction(key, keylen);
+    } else {
+        hash = dictGetHash(d, key);
+    }
     if (existing) *existing = NULL;
     idx = hash & DICTHT_SIZE_MASK(d->ht_size_exp[0]);
 
@@ -1743,18 +1835,52 @@ dictEntryLink dictFindLinkForInsert(dict *d, const void *key, dictEntry **existi
 
     /* Expand the hash table if needed */
     _dictExpandIfNeeded(d);
-    keyCmpFunc cmpFunc = dictGetCmpFunc(d);
 
+    if (likely(!dictIsRehashing(d))) {
+        idx = hash & DICTHT_SIZE_MASK(d->ht_size_exp[0]);
+        he = d->ht_table[0][idx];
+        if (likely(kvobj_dict)) {
+            while (he) {
+                if (dictKvobjKeyEqual(key, keylen, dictGetKey(he))) {
+                    if (existing) *existing = he;
+                    return NULL;
+                }
+                he = dictGetNext(he);
+            }
+        } else {
+            dictCmpCache cmpCache = {0};
+            keyCmpFunc cmpFunc = dictGetCmpFunc(d);
+            while (he) {
+                const void *he_key = dictStoredKey2Key(d, dictGetKey(he));
+                if (key == he_key || cmpFunc(&cmpCache, key, he_key)) {
+                    if (existing) *existing = he;
+                    return NULL;
+                }
+                he = dictGetNext(he);
+            }
+        }
+        return &d->ht_table[0][idx];
+    }
+
+    dictCmpCache cmpCache = {0};
+    keyCmpFunc cmpFunc = dictGetCmpFunc(d);
     for (table = 0; table <= 1; table++) {
         if (table == 0 && (long)idx < d->rehashidx) continue; 
         idx = hash & DICTHT_SIZE_MASK(d->ht_size_exp[table]);
         /* Search if this slot does not already contain the given key */
         he = d->ht_table[table][idx];
         while(he) {
-            const void *he_key = dictStoredKey2Key(d, dictGetKey(he));            
-            if (key == he_key || cmpFunc(&cmpCache, key, he_key)) {
-                if (existing) *existing = he;
-                return NULL;
+            if (likely(kvobj_dict)) {
+                if (dictKvobjKeyEqual(key, keylen, dictGetKey(he))) {
+                    if (existing) *existing = he;
+                    return NULL;
+                }
+            } else {
+                const void *he_key = dictStoredKey2Key(d, dictGetKey(he));
+                if (key == he_key || cmpFunc(&cmpCache, key, he_key)) {
+                    if (existing) *existing = he;
+                    return NULL;
+                }
             }
             he = dictGetNext(he);
         }
@@ -1936,7 +2062,7 @@ int compareCallback(dictCmpCache *cache, const void *key1, const void *key2) {
     l1 = strlen((char*)key1);
     l2 = strlen((char*)key2);
     if (l1 != l2) return 0;
-    return memcmp(key1, key2, l1) == 0;
+    return S2603_MEMCMP(key1, key2, l1) == 0;
 }
 
 void freeCallback(dict *d, void *val) {
@@ -1952,7 +2078,7 @@ char *stringFromLongLong(long long value) {
 
     len = snprintf(buf,sizeof(buf),"%lld",value);
     s = zmalloc(len+1);
-    memcpy(s, buf, len);
+    S2603_MEMCPY(s, buf, len);
     s[len] = '\0';
     return s;
 }
@@ -1978,7 +2104,7 @@ char *stringFromSubstring(void) {
     size_t startIndex = rand() % (LARGE_STRING_SIZE - substringSize + 1);
     /* Allocate memory for the substring (+1 for null terminator) */
     char *s = zmalloc(substringSize + 1);
-    memcpy(s, largeString + startIndex, substringSize); // Copy the substring
+    S2603_MEMCPY(s, largeString + startIndex, substringSize); // Copy the substring
     s[substringSize] = '\0'; // Null-terminate the string
     return s;
 }

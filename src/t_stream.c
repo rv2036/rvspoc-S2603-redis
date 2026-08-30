@@ -214,7 +214,7 @@ robj *streamDup(robj *o) {
         lp_bytes = lpBytes(lp);
         unsigned char *new_lp = zmalloc(lp_bytes);
         new_s->alloc_size += lp_bytes;
-        memcpy(new_lp, lp, lp_bytes);
+        S2603_MEMCPY(new_lp, lp, lp_bytes);
         raxInsert(new_s->rax, ri.key, ri.key_len,
                   new_lp, NULL);
     }
@@ -442,7 +442,7 @@ void streamEncodeID(void *buf, streamID *id) {
     uint64_t e[2];
     e[0] = htonu64(id->ms);
     e[1] = htonu64(id->seq);
-    memcpy(buf,e,sizeof(e));
+    S2603_MEMCPY(buf,e,sizeof(e));
 }
 
 /* This is the reverse of streamEncodeID(): the decoded ID will be stored
@@ -450,7 +450,7 @@ void streamEncodeID(void *buf, streamID *id) {
  * to a 128 bit big-endian encoded ID. */
 void streamDecodeID(void *buf, streamID *id) {
     uint64_t e[2];
-    memcpy(e,buf,sizeof(e));
+    S2603_MEMCPY(e,buf,sizeof(e));
     id->ms = ntohu64(e[0]);
     id->seq = ntohu64(e[1]);
 }
@@ -662,7 +662,7 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
         flags |= STREAM_ITEM_FLAG_SAMEFIELDS;
     } else {
         serverAssert(ri.key_len == sizeof(rax_key));
-        memcpy(rax_key,ri.key,sizeof(rax_key));
+        S2603_MEMCPY(rax_key,ri.key,sizeof(rax_key));
 
         /* Read the master ID from the radix tree key. */
         streamDecodeID(rax_key,&master_id);
@@ -690,7 +690,7 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
                 unsigned char *e = lpGet(lp_ele,&e_len,buf);
                 /* Stop if there is a mismatch. */
                 if (sdslen(field) != (size_t)e_len ||
-                    memcmp(e,field,e_len) != 0) break;
+                    S2603_MEMCMP(e,field,e_len) != 0) break;
                 lp_ele = lpNext(lp,lp_ele);
             }
             /* All fields are the same! We can compress the field names
@@ -1080,7 +1080,7 @@ int64_t streamTrimByID(stream *s, streamID minid, int approx) {
  * On error -1 is returned and a reply is sent. */
 static int streamParseAddOrTrimArgsOrReply(client *c, streamAddTrimArgs *args, int xadd) {
     /* Initialize arguments to defaults */
-    memset(args, 0, sizeof(*args));
+    S2603_MEMSET(args, 0, sizeof(*args));
     args->delete_strategy = DELETE_STRATEGY_NONE;
 
     /* Parse options. */
@@ -1270,7 +1270,7 @@ static int streamParseAddOrTrimArgsOrReply(client *c, streamAddTrimArgs *args, i
 
 static int streamParseAckDelArgsOrReply(client *c, int start_pos, streamAckDelArgs *args) {
     /* Initialize arguments to defaults */
-    memset(args, 0, sizeof(*args));
+    S2603_MEMSET(args, 0, sizeof(*args));
     args->startidx = -1;
     args->delete_strategy = DELETE_STRATEGY_NONE;
 
@@ -2313,7 +2313,7 @@ size_t streamReplyWithRangeFromConsumerPEL(client *c, stream *s, streamID *start
     raxStart(&ri,consumer->pel);
     raxSeek(&ri,">=",startkey,sizeof(startkey));
     while(raxNext(&ri) && (!count || arraylen < count)) {
-        if (end && memcmp(ri.key,endkey,ri.key_len) > 0) break;
+        if (end && S2603_MEMCMP(ri.key,endkey,ri.key_len) > 0) break;
         streamID thisid;
         streamDecodeID(ri.key,&thisid);
         if (streamReplyWithRange(c,s,&thisid,&thisid,1,0,-1,NULL,NULL,
@@ -2379,7 +2379,7 @@ kvobj *streamTypeLookupWriteOrCreate(client *c, robj *key, int no_create) {
 int streamGenericParseIDOrReply(client *c, const robj *o, streamID *id, uint64_t missing_seq, int strict, int *seq_given) {
     char buf[128];
     if (sdslen(o->ptr) > sizeof(buf)-1) goto invalid;
-    memcpy(buf,o->ptr,sdslen(o->ptr)+1);
+    S2603_MEMCPY(buf,o->ptr,sdslen(o->ptr)+1);
 
     if (strict && (buf[0] == '-' || buf[0] == '+') && buf[1] == '\0')
         goto invalid;
@@ -4260,7 +4260,7 @@ void xpendingCommand(client *c) {
         void *arraylen_ptr = addReplyDeferredLen(c);
         size_t arraylen = 0;
 
-        while(count && raxNext(&ri) && memcmp(ri.key,endkey,ri.key_len) <= 0) {
+        while(count && raxNext(&ri) && S2603_MEMCMP(ri.key,endkey,ri.key_len) <= 0) {
             streamNACK *nack = ri.data;
 
             if (nack->consumer && minidle) {
@@ -5713,6 +5713,8 @@ static void pelListUpdate(streamCG *cg, streamNACK *nack, mstime_t new_delivery_
  * ensuring the earliest wakeup time is preserved for multi-client scenarios.
  * Note that the reference count is only incremented for newly added keys,
  * not for updates to existing entries. */
+static unsigned int s2603_stream_claim_pending_count;
+
 void trackStreamClaimTimeouts(client *c, robj **keys, int numkeys, uint64_t expire_time) {
     dictEntry *db_watch_entry, *db_watch_existing_entry;
     uint64_t old_expire_time;
@@ -5721,6 +5723,7 @@ void trackStreamClaimTimeouts(client *c, robj **keys, int numkeys, uint64_t expi
     for (j = 0; j < numkeys; j++) {
         db_watch_entry = dictAddRaw(c->db->stream_claim_pending_keys, keys[j], &db_watch_existing_entry);
         if (db_watch_entry != NULL) {
+            s2603_stream_claim_pending_count++;
             dictSetUnsignedIntegerVal(db_watch_entry, expire_time);
             incrRefCount(keys[j]);
         } else {
@@ -5750,6 +5753,8 @@ void handleClaimableStreamEntries(void) {
     int dbs_per_call = CRON_DBS_PER_CALL;
     int j;
 
+    if (likely(s2603_stream_claim_pending_count == 0)) return;
+
     if (dbs_per_call > server.dbnum) dbs_per_call = server.dbnum;
 
     for (j = 0; j < dbs_per_call; j++) {
@@ -5769,12 +5774,14 @@ void handleClaimableStreamEntries(void) {
 
             if (!kv || kv->type != OBJ_STREAM) {
                 dictDelete(db->stream_claim_pending_keys, key);
+                s2603_stream_claim_pending_count--;
                 continue;
             }
 
             if (expire_time < (uint64_t)server.mstime) {
                 signalKeyAsReady(db, key, kv->type);
                 dictDelete(db->stream_claim_pending_keys, key);
+                s2603_stream_claim_pending_count--;
             }
         }
         dictResetIterator(&di);
@@ -5797,7 +5804,7 @@ static int idmpDictKeyCompare(dictCmpCache *cache, const void *key1, const void 
     const idmpEntry *e1 = (const idmpEntry *)key1;
     const idmpEntry *e2 = (const idmpEntry *)key2;
     if (e1->iid_len != e2->iid_len) return 0;
-    return memcmp((const char *)e1->iid, (const char *)e2->iid, e1->iid_len) == 0;
+    return S2603_MEMCMP((const char *)e1->iid, (const char *)e2->iid, e1->iid_len) == 0;
 }
 
 /* Dictionary type for IDMP entries - keys are idmpEntry pointers, values are NULL */
@@ -5817,8 +5824,9 @@ dictType idmpDictType = {
     .no_value = 0,              /* Use regular dict entries with NULL values to support defrag */
     .keys_are_odd = 0,          /* keys are not odd */
     .force_full_rehash = 0,     /* no force full rehash */
-    NULL,                       /* key from stored key */
-    NULL,                       /* on dict release */
+    .stored_key_is_kvobj = 0,
+    .keyFromStoredKey = NULL,   /* key from stored key */
+    .onDictRelease = NULL,      /* on dict release */
 };
 
 /* Create a new idmpEntry with the given IID string.
@@ -5830,7 +5838,7 @@ idmpEntry *idmpEntryCreate(const char *iid, size_t iid_len, size_t *alloc_size) 
     
     entry->next = NULL;
     entry->iid_len = iid_len;
-    memcpy(entry->iid, iid, iid_len);
+    S2603_MEMCPY(entry->iid, iid, iid_len);
     
     *alloc_size += usable;
     

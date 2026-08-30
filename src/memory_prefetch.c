@@ -219,7 +219,7 @@ static void dictPrefetcherFree(dictPrefetcher *p) {
 /* Configure the prefetcher for a single batch and seed every lookup's
  * starting state. dicts/keys must remain valid until dictPrefetcherRun
  * returns; only the pointers are stored. */
-static void dictPrefetcherReset(dictPrefetcher *p, dict **dicts, void **keys, size_t nkeys) {
+static void __attribute__((unused)) dictPrefetcherReset(dictPrefetcher *p, dict **dicts, void **keys, size_t nkeys) {
     serverAssert(nkeys <= p->max_keys);
     p->dicts = dicts;
     p->keys = keys;
@@ -262,7 +262,7 @@ static void dictPrefetcherReset(dictPrefetcher *p, dict **dicts, void **keys, si
  * Any prefetching of the entry's key payload (e.g. an out-of-line kvobj head)
  * and the entry's value payload (e.g. kv->ptr for a RAW string) is delegated
  * to dictType->prefetchEntryKey and prefetchEntryValue respectively. */
-static void dictPrefetcherRun(dictPrefetcher *p) {
+static void __attribute__((unused)) dictPrefetcherRun(dictPrefetcher *p) {
     dictPrefetchLookup *lk;
     while ((lk = dictPrefetchNextInFlight(p))) {
         switch (lk->state) {
@@ -302,6 +302,12 @@ static void dictPrefetcherRun(dictPrefetcher *p) {
  *   }
  * ----------------------------------------------------------------------- */
 void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys) {
+#if defined(__riscv) && !defined(__riscv_zicbop)
+    (void)dicts;
+    (void)keys;
+    (void)nkeys;
+    return;
+#else
     /* Single-key prefetch has no benefit — nothing to interleave with.
      * Callers passing nkeys==1 (e.g. tail of a multi-key batch) should
      * fall through to a direct lookup. */
@@ -316,6 +322,7 @@ void dictPrefetchKeys(dict **dicts, void **keys, size_t nkeys) {
     dictPrefetcher p = { .lookups = lookups, .max_keys = nkeys };
     dictPrefetcherReset(&p, dicts, keys, nkeys);
     dictPrefetcherRun(&p);
+#endif
 }
 
 /* --------------------------------------------------------------------------
@@ -422,6 +429,9 @@ int determinePrefetchCount(int len) {
  * 3. Prefetch the keys and values for all commands in the current batch from
  *    the main dictionaries. */
 void prefetchCommands(void) {
+#if defined(__riscv) && !defined(__riscv_zicbop)
+    return;
+#else
     if (!batch || server.loading) return;
 
     /* Prefetch argv's for all pending commands */
@@ -467,6 +477,7 @@ void prefetchCommands(void) {
         dictPrefetcherReset(&batch->prefetcher, batch->keys_dicts, batch->keys, batch->key_count);
         dictPrefetcherRun(&batch->prefetcher);
     }
+#endif
 }
 
 /* Adds the client's command to the current batch.

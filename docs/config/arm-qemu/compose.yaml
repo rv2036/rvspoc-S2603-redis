@@ -1,0 +1,17 @@
+services:
+  arm-cross:
+    build:
+      context: .
+    image: s2603-redis-arm:local
+    platform: linux/amd64
+    working_dir: /work
+    init: true
+    tty: true
+    stdin_open: true
+    volumes:
+      - ../../..:/source:ro
+      - ../../../../../results:/results
+    tmpfs:
+      - /work:exec
+    environment:
+      QEMU_LD_PREFIX: /usr/aarch64-linux-gnu

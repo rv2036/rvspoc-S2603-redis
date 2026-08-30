@@ -137,6 +137,46 @@ static uint64_t VectorSetTypeNextId = 0;
 // Maximum allowed vector dimension for input vectors and sets.
 #define VSET_MAX_VECTOR_DIM (1<<16)
 
+/* Fast path for the short decimal spelling used by VALUES vectors. Inputs
+ * outside this conservative grammar retain Redis' full string-to-double path. */
+static int parseShortDecimal(RedisModuleString *str, double *out) {
+    size_t len;
+    const char *p = RedisModule_StringPtrLen(str, &len);
+    if (len == 0 || len > 12) return 0;
+
+    size_t i = 0;
+    int sign = 1;
+    if (p[i] == '-' || p[i] == '+') {
+        if (p[i++] == '-') sign = -1;
+        if (i == len) return 0;
+    }
+
+    uint64_t mantissa = 0;
+    unsigned fraction = 0;
+    int dot = 0;
+    int digits = 0;
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c >= '0' && c <= '9') {
+            mantissa = mantissa * 10 + (c - '0');
+            digits++;
+            if (dot && ++fraction > 6) return 0;
+        } else if (c == '.' && !dot) {
+            dot = 1;
+        } else {
+            return 0;
+        }
+    }
+    if (!digits) return 0;
+
+    static const double scale[] = {
+        1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0
+    };
+    double value = (double)mantissa / scale[fraction];
+    *out = sign < 0 ? -value : value;
+    return 1;
+}
+
 /* ========================== Internal data structure  ====================== */
 
 /* Our abstract data type needs a dual representation similar to Redis
@@ -166,16 +206,19 @@ struct vsetNodeVal {
     RedisModuleString *attrib;
 };
 
-/* Count the number of set bits in an integer (population count/Hamming weight).
- * This is a portable implementation that doesn't rely on compiler
- * extensions. */
+/* Count set bits; use the compiler primitive when available and keep a
+ * portable fallback for other toolchains. */
 static inline uint32_t bit_count(uint32_t n) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcount(n);
+#else
     uint32_t count = 0;
     while (n) {
         count += n & 1;
         n >>= 1;
     }
     return count;
+#endif
 }
 
 /* Create a Hadamard-based projection matrix for dimensionality reduction.
@@ -432,7 +475,8 @@ float *parseVector(RedisModuleString **argv, int argc, int start_idx,
 
         for (int j = 0; j < vdim; j++) {
             double val;
-            if (RedisModule_StringToDouble(argv[start_idx+2+j],&val)
+            if (!parseShortDecimal(argv[start_idx+2+j], &val) &&
+                RedisModule_StringToDouble(argv[start_idx+2+j],&val)
                 != REDISMODULE_OK)
             {
                 RedisModule_Free(vec);
@@ -834,8 +878,11 @@ void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
     if (ef > vset->hnsw->node_count) ef = vset->hnsw->node_count;
 
     /* Perform search */
-    hnswNode **neighbors = RedisModule_Alloc(sizeof(hnswNode*)*ef);
-    float *distances = RedisModule_Alloc(sizeof(float)*ef);
+    size_t neighbors_bytes = sizeof(hnswNode*) * ef;
+    size_t result_bytes = neighbors_bytes + sizeof(float) * ef;
+    void *result_buffer = RedisModule_Alloc(result_bytes);
+    hnswNode **neighbors = result_buffer;
+    float *distances = (float *)((char *)result_buffer + neighbors_bytes);
     unsigned int found;
     if (ground_truth) {
         found = hnsw_ground_truth_with_filter(vset->hnsw, vec, ef, neighbors,
@@ -902,8 +949,7 @@ void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
     }
 
     RedisModule_Free(vec);
-    RedisModule_Free(neighbors);
-    RedisModule_Free(distances);
+    RedisModule_Free(result_buffer);
     if (filter_expr) exprFree(filter_expr);
 }
 
@@ -924,7 +970,6 @@ void *VSIM_thread(void *arg) {
     exprstate *filter_expr = targ[8];
     unsigned long filter_ef = (unsigned long)targ[9];
     unsigned long ground_truth = (unsigned long)targ[10];
-    RedisModule_Free(targ[4]);
     RedisModule_Free(targ);
 
     /* Lock the object and signal that we are no longer pending
@@ -1149,12 +1194,12 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
          * free slot if all the HNSW_MAX_THREADS slots are used. */
         RedisModuleBlockedClient *bc = RedisModule_BlockClient(ctx,NULL,NULL,NULL,0);
         pthread_t tid;
-        void **targ = RedisModule_Alloc(sizeof(void*)*11);
+        void **targ = RedisModule_Alloc(sizeof(void*)*11 + sizeof(float));
         targ[0] = bc;
         targ[1] = vset;
         targ[2] = vec;
         targ[3] = (void*)count;
-        targ[4] = RedisModule_Alloc(sizeof(float));
+        targ[4] = (char *)targ + sizeof(void*)*11;
         *((float*)targ[4]) = epsilon;
         targ[5] = (void*)(unsigned long)withscores;
         targ[6] = (void*)(unsigned long)withattribs;
@@ -1167,7 +1212,6 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
         if (pthread_create(&tid,NULL,VSIM_thread,targ) != 0) {
             vset->thread_creation_pending--;
             RedisModule_AbortBlock(bc);
-            RedisModule_Free(targ[4]);
             RedisModule_Free(targ);
             VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
         }

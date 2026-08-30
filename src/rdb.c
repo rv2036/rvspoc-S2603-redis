@@ -165,37 +165,33 @@ long long rdbLoadMillisecondTime(rio *rdb, int rdbver) {
 /* Saves an encoded length. The first two bits in the first byte are used to
  * hold the encoding type. See the RDB_* definitions for more information
  * on the types of encoding. */
-int rdbSaveLen(rio *rdb, uint64_t len) {
-    unsigned char buf[2];
-    size_t nwritten;
-
+static int rdbEncodeLen(unsigned char *buf, uint64_t len) {
     if (len < (1<<6)) {
-        /* Save a 6 bit len */
         buf[0] = (len&0xFF)|(RDB_6BITLEN<<6);
-        if (rdbWriteRaw(rdb,buf,1) == -1) return -1;
-        nwritten = 1;
-    } else if (len < (1<<14)) {
-        /* Save a 14 bit len */
+        return 1;
+    }
+    if (len < (1<<14)) {
         buf[0] = ((len>>8)&0xFF)|(RDB_14BITLEN<<6);
         buf[1] = len&0xFF;
-        if (rdbWriteRaw(rdb,buf,2) == -1) return -1;
-        nwritten = 2;
-    } else if (len <= UINT32_MAX) {
-        /* Save a 32 bit len */
-        buf[0] = RDB_32BITLEN;
-        if (rdbWriteRaw(rdb,buf,1) == -1) return -1;
-        uint32_t len32 = htonl(len);
-        if (rdbWriteRaw(rdb,&len32,4) == -1) return -1;
-        nwritten = 1+4;
-    } else {
-        /* Save a 64 bit len */
-        buf[0] = RDB_64BITLEN;
-        if (rdbWriteRaw(rdb,buf,1) == -1) return -1;
-        len = htonu64(len);
-        if (rdbWriteRaw(rdb,&len,8) == -1) return -1;
-        nwritten = 1+8;
+        return 2;
     }
-    return nwritten;
+    if (len <= UINT32_MAX) {
+        uint32_t len32 = htonl(len);
+        buf[0] = RDB_32BITLEN;
+        S2603_MEMCPY(buf + 1, &len32, sizeof(len32));
+        return 1 + sizeof(len32);
+    }
+    buf[0] = RDB_64BITLEN;
+    len = htonu64(len);
+    S2603_MEMCPY(buf + 1, &len, sizeof(len));
+    return 1 + sizeof(len);
+}
+
+int rdbSaveLen(rio *rdb, uint64_t len) {
+    unsigned char buf[1 + sizeof(uint64_t)];
+    size_t nwritten = rdbEncodeLen(buf, len);
+
+    return rdbWriteRaw(rdb, buf, nwritten) == -1 ? -1 : (int)nwritten;
 }
 
 
@@ -324,7 +320,7 @@ void *rdbLoadIntegerObject(rio *rdb, int enctype, int flags, size_t *lenptr, siz
             if (usable) *usable = sdsAllocSize(p);
         } 
         
-        memcpy(p,buf,len);
+        S2603_MEMCPY(p,buf,len);
         return p;
     } else if (encode) {
         return createStringObjectFromLongLongForValue(val);
@@ -347,24 +343,18 @@ int rdbTryIntegerEncoding(char *s, size_t len, unsigned char *enc) {
 
 ssize_t rdbSaveLzfBlob(rio *rdb, void *data, size_t compress_len,
                        size_t original_len) {
-    unsigned char byte;
-    ssize_t n, nwritten = 0;
+    unsigned char header[1 + 2 * (1 + sizeof(uint64_t))];
+    size_t header_len = 0;
+    ssize_t n;
 
     /* Data compressed! Let's save it on disk */
-    byte = (RDB_ENCVAL<<6)|RDB_ENC_LZF;
-    if ((n = rdbWriteRaw(rdb,&byte,1)) == -1) goto writeerr;
-    nwritten += n;
-
-    if ((n = rdbSaveLen(rdb,compress_len)) == -1) goto writeerr;
-    nwritten += n;
-
-    if ((n = rdbSaveLen(rdb,original_len)) == -1) goto writeerr;
-    nwritten += n;
+    header[header_len++] = (RDB_ENCVAL<<6)|RDB_ENC_LZF;
+    header_len += rdbEncodeLen(header + header_len, compress_len);
+    header_len += rdbEncodeLen(header + header_len, original_len);
+    if ((n = rdbWriteRaw(rdb, header, header_len)) == -1) goto writeerr;
 
     if ((n = rdbWriteRaw(rdb,data,compress_len)) == -1) goto writeerr;
-    nwritten += n;
-
-    return nwritten;
+    return header_len + n;
 
 writeerr:
     return -1;
@@ -372,19 +362,21 @@ writeerr:
 
 ssize_t rdbSaveLzfStringObject(rio *rdb, unsigned char *s, size_t len) {
     size_t comprlen, outlen;
-    void *out;
+    unsigned char small_out[512];
+    unsigned char *out;
 
     /* We require at least four bytes compression for this to be worth it */
     if (len <= 4) return 0;
     outlen = len-4;
-    if ((out = zmalloc(outlen+1)) == NULL) return 0;
+    out = outlen < sizeof(small_out) ? small_out : zmalloc(outlen+1);
+    if (!out) return 0;
     comprlen = lzf_compress(s, len, out, outlen);
     if (comprlen == 0) {
-        zfree(out);
+        if (out != small_out) zfree(out);
         return 0;
     }
     ssize_t nwritten = rdbSaveLzfBlob(rdb, out, comprlen, len);
-    zfree(out);
+    if (out != small_out) zfree(out);
     return nwritten;
 }
 
@@ -397,12 +389,20 @@ void *rdbLoadLzfStringObject(rio *rdb, int flags, size_t *lenptr, size_t *usable
     int robjFlag = !(plainFlag || sdsFlag); /* not plain/sds */
 
     uint64_t len, clen;
+    unsigned char small_c[256];
     unsigned char *c = NULL;
     char *val = NULL;
+    int c_heap = 0;
 
     if ((clen = rdbLoadLen(rdb,NULL)) == RDB_LENERR) return NULL;
     if ((len = rdbLoadLen(rdb,NULL)) == RDB_LENERR) return NULL;
-    if ((c = ztrymalloc(clen)) == NULL) {
+    if (clen <= sizeof(small_c)) {
+        c = small_c;
+    } else {
+        c = ztrymalloc(clen);
+        c_heap = 1;
+    }
+    if (c == NULL) {
         serverLog(isRestoreContext()? LL_VERBOSE: LL_WARNING, "rdbLoadLzfStringObject failed allocating %llu bytes", (unsigned long long)clen);
         goto err;
     }
@@ -429,12 +429,12 @@ void *rdbLoadLzfStringObject(rio *rdb, int flags, size_t *lenptr, size_t *usable
         rdbReportCorruptRDB("Invalid LZF compressed string");
         goto err;
     }
-    zfree(c);
+    if (c_heap) zfree(c);
 
     return (robjFlag) ? createObject(OBJ_STRING,val) : (void *) val;
 
 err:
-    zfree(c);
+    if (c_heap) zfree(c);
     if (plainFlag) {
         zfree(val);
     } else {
@@ -469,6 +469,15 @@ ssize_t rdbSaveRawString(rio *rdb, unsigned char *s, size_t len) {
     }
 
     /* Store verbatim */
+    if (len <= 128) {
+        unsigned char buf[1 + sizeof(uint64_t) + 128];
+        int n = rdbEncodeLen(buf, len);
+
+        if (!rdb) return n + len;
+        if (len) S2603_MEMCPY(buf + n, s, len);
+        if (rdbWriteRaw(rdb, buf, n + len) == -1) return -1;
+        return n + len;
+    }
     if ((n = rdbSaveLen(rdb,len)) == -1) return -1;
     nwritten += n;
     if (len > 0) {
@@ -486,12 +495,15 @@ ssize_t rdbSaveLongLongAsStringObject(rio *rdb, long long value) {
     if (enclen > 0) {
         return rdbWriteRaw(rdb,buf,enclen);
     } else {
+        unsigned char out[1 + sizeof(uint64_t) + 32];
+
         /* Encode as string */
         enclen = ll2string((char*)buf,32,value);
         serverAssert(enclen < 32);
-        if ((n = rdbSaveLen(rdb,enclen)) == -1) return -1;
-        nwritten += n;
-        if ((n = rdbWriteRaw(rdb,buf,enclen)) == -1) return -1;
+        int header = rdbEncodeLen(out, enclen);
+        S2603_MEMCPY(out + header, buf, enclen);
+        if (!rdb) return header + enclen;
+        if ((n = rdbWriteRaw(rdb, out, header + enclen)) == -1) return -1;
         nwritten += n;
     }
     return nwritten;
@@ -1576,12 +1588,91 @@ size_t rdbSavedObjectLen(robj *o, robj *key, int dbid) {
     return len;
 }
 
+/* One write for the common unexpired string key/value pair. */
+static int rdbSaveSmallStringPair(rio *rdb, robj *key, robj *val) {
+    if (val->type != OBJ_STRING) return 0;
+
+    size_t key_len, val_len;
+    const unsigned char *key_ptr;
+    const unsigned char *value_ptr;
+    unsigned char key_buf[1 + sizeof(uint64_t) + 32];
+    unsigned char value_buf[1 + sizeof(uint64_t) + 32];
+    int key_encoded = 0;
+    int value_encoded = val->encoding == OBJ_ENCODING_INT;
+
+    if (sdsEncodedObject(key)) {
+        key_len = sdslen(key->ptr);
+        key_ptr = (unsigned char *)key->ptr;
+        if (key_len <= 11) {
+            int encoded = rdbTryIntegerEncoding(key->ptr, key_len, key_buf);
+            if (encoded > 0) {
+                key_len = encoded;
+                key_ptr = key_buf;
+                key_encoded = 1;
+            }
+        }
+    } else if (key->encoding == OBJ_ENCODING_INT) {
+        key_len = rdbEncodeInteger((long long)(long)key->ptr, key_buf);
+        if (!key_len) {
+            char digits[32];
+            int digits_len = ll2string(digits, sizeof(digits), (long long)(long)key->ptr);
+            int header = rdbEncodeLen(key_buf, digits_len);
+            S2603_MEMCPY(key_buf + header, digits, digits_len);
+            key_len = header + digits_len;
+        }
+        key_ptr = key_buf;
+        key_encoded = 1;
+    } else return 0;
+
+    if (value_encoded) {
+        val_len = rdbEncodeInteger((long long)(long)val->ptr, value_buf);
+        if (!val_len) {
+            char digits[32];
+            int digits_len = ll2string(digits, sizeof(digits), (long long)(long)val->ptr);
+            int header = rdbEncodeLen(value_buf, digits_len);
+            S2603_MEMCPY(value_buf + header, digits, digits_len);
+            val_len = header + digits_len;
+        }
+        value_ptr = value_buf;
+    } else {
+        if (!sdsEncodedObject(val)) return 0;
+        val_len = sdslen(val->ptr);
+        value_ptr = val->ptr;
+    }
+
+    size_t raw_limit = server.rdb_compression ? 20 : 128;
+    if (!key_encoded && key_len > raw_limit) return 0;
+    if (!value_encoded && val_len > raw_limit) return 0;
+    if (!value_encoded && val_len <= 11) {
+        int encoded = rdbTryIntegerEncoding(val->ptr, val_len, value_buf);
+        if (encoded > 0) {
+            val_len = encoded;
+            value_ptr = value_buf;
+            value_encoded = 1;
+        }
+    }
+
+    unsigned char buf[1 + 2 * (1 + sizeof(uint64_t) + 128)];
+    size_t n = 0;
+    buf[n++] = RDB_TYPE_STRING;
+    if (!key_encoded) n += rdbEncodeLen(buf + n, key_len);
+    S2603_MEMCPY(buf + n, key_ptr, key_len);
+    n += key_len;
+    if (!value_encoded) n += rdbEncodeLen(buf + n, val_len);
+    if (val_len > sizeof(buf) - n) return 0;
+    S2603_MEMCPY(buf + n, value_ptr, val_len);
+    n += val_len;
+    if (rdbWriteRaw(rdb, buf, n) == -1) return -1;
+    return 1;
+}
+
 /* Save a key-value pair, with expire time, type, key, value.
  * On error -1 is returned.
  * On success if the key was actually saved 1 is returned. */
 int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, int dbid) {
     int savelru = server.maxmemory_policy & MAXMEMORY_FLAG_LRU;
     int savelfu = server.maxmemory_policy & MAXMEMORY_FLAG_LFU;
+    uint32_t module_meta = getModuleMetaBits(val->metabits);
 
     /* Save the expire time */
     if (expiretime != -1) {
@@ -1610,16 +1701,23 @@ int rdbSaveKeyValuePair(rio *rdb, robj *key, robj *val, long long expiretime, in
     }
 
     /* if needed save key metadata  */
-    if (getModuleMetaBits(val->metabits)) {
+    if (module_meta) {
         if (rdbSaveKeyMetadata(rdb, key, val, dbid) == -1)
             return -1;
     }
 
     /* Save type, key, value */
+    if (expiretime == -1 && !savelru && !savelfu &&
+        !module_meta) {
+        int fast = rdbSaveSmallStringPair(rdb, key, val);
+        if (fast < 0) return -1;
+        if (fast) goto done;
+    }
     if (rdbSaveObjectType(rdb,val) == -1) return -1;
     if (rdbSaveStringObject(rdb,key) == -1) return -1;
     if (rdbSaveObject(rdb,val,key,dbid) == -1) return -1;
 
+done:
     /* Delay return if required (for testing) */
     if (server.rdb_key_save_delay)
         debugDelay(server.rdb_key_save_delay);
@@ -4080,7 +4178,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
     rdb->max_processing_chunk = server.loading_process_events_interval_bytes;
     if (rioRead(rdb,buf,9) == 0) goto eoferr;
     buf[9] = '\0';
-    if (memcmp(buf,"REDIS",5) != 0) {
+    if (S2603_MEMCMP(buf,"REDIS",5) != 0) {
         serverLog(LL_WARNING,"Wrong signature trying to load DB from file");
         return C_ERR;
     }
@@ -4196,7 +4294,7 @@ int rdbLoadRioWithLoadingCtx(rio *rdb, int rdbflags, rdbSaveInfo *rsi, rdbLoadin
                 if (rsi) rsi->repl_stream_db = atoi(auxval->ptr);
             } else if (!strcasecmp(auxkey->ptr,"repl-id")) {
                 if (rsi && sdslen(auxval->ptr) == CONFIG_RUN_ID_SIZE) {
-                    memcpy(rsi->repl_id,auxval->ptr,CONFIG_RUN_ID_SIZE+1);
+                    S2603_MEMCPY(rsi->repl_id,auxval->ptr,CONFIG_RUN_ID_SIZE+1);
                     rsi->repl_id_is_set = 1;
                 }
             } else if (!strcasecmp(auxkey->ptr,"repl-offset")) {

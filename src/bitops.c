@@ -29,6 +29,12 @@
 #include <arm_neon.h>
 #endif
 
+#ifdef __riscv_vector
+#include <riscv_vector.h>
+#include "rvv_runtime.h"
+#endif
+#include "rvv_coverage.h"
+
 #ifdef HAVE_AVX2
 #define BITOP_USE_AVX2 (__builtin_cpu_supports("avx2"))
 #else
@@ -86,7 +92,7 @@ long long redisPopcount(void *s, long count) {
         /* Use separate counters to make the CPU think there are no
          * dependencies between these popcnt operations. */
         uint64_t cnt[4];
-        memset(cnt, 0, sizeof(cnt));
+        S2603_MEMSET(cnt, 0, sizeof(cnt));
 
         /* Count bits 32 bytes at a time by using popcnt.
          * Unroll the loop to avoid the overhead of a single popcnt per iteration,
@@ -150,6 +156,223 @@ remain:
     while(count--) bits += bitsinbyte[*p++];
     return bits;
 }
+
+#ifdef __riscv_vector
+/* K1's m4 reduction is reduction-bound once the bitmap is several VLMAXs
+ * long. Accumulate widened byte counts per 4 KiB block, then reduce once.
+ * The final u16 reduction is then bounded by 4096 * 8 = 32768 and cannot
+ * wrap at UINT16_MAX, including for an all-ones bitmap. */
+static __attribute__((noinline)) long long redisPopCountRvvAccumM4(const unsigned char *p, long count) {
+    long long bits = 0;
+
+    while (count) {
+        size_t block = count > 4096 ? 4096 : (size_t)count;
+        size_t vlmax = __riscv_vsetvl_e8m4(block);
+        size_t full = block - (block % vlmax);
+        size_t done = 0;
+        vuint16m8_t acc = __riscv_vmv_v_x_u16m8(0, vlmax);
+
+        while (done < full) {
+            vuint8m4_t bytes = __riscv_vle8_v_u8m4(p, vlmax);
+            vuint8m4_t shifted = __riscv_vsrl_vx_u8m4(bytes, 1, vlmax);
+            vuint8m4_t values = __riscv_vsub_vv_u8m4(bytes,
+                __riscv_vand_vx_u8m4(shifted, 0x55, vlmax), vlmax);
+
+            shifted = __riscv_vsrl_vx_u8m4(values, 2, vlmax);
+            values = __riscv_vadd_vv_u8m4(
+                __riscv_vand_vx_u8m4(values, 0x33, vlmax),
+                __riscv_vand_vx_u8m4(shifted, 0x33, vlmax), vlmax);
+            values = __riscv_vand_vx_u8m4(
+                __riscv_vadd_vv_u8m4(values,
+                    __riscv_vsrl_vx_u8m4(values, 4, vlmax), vlmax), 0x0f, vlmax);
+            acc = __riscv_vadd_vv_u16m8(acc,
+                __riscv_vzext_vf2_u16m8(values, vlmax), vlmax);
+            p += vlmax;
+            done += vlmax;
+        }
+
+        if (full) {
+            vuint16m1_t zero = __riscv_vmv_v_x_u16m1(0, 1);
+            vuint16m1_t sum = __riscv_vredsum_vs_u16m8_u16m1(acc, zero, vlmax);
+            uint16_t partial;
+
+            __riscv_vse16_v_u16m1(&partial, sum, 1);
+            bits += partial;
+        }
+
+        if (full < block) {
+            size_t vl = __riscv_vsetvl_e8m4(block - full);
+            vuint8m4_t bytes = __riscv_vle8_v_u8m4(p, vl);
+            vuint8m4_t shifted = __riscv_vsrl_vx_u8m4(bytes, 1, vl);
+            vuint8m4_t values = __riscv_vsub_vv_u8m4(bytes,
+                __riscv_vand_vx_u8m4(shifted, 0x55, vl), vl);
+
+            shifted = __riscv_vsrl_vx_u8m4(values, 2, vl);
+            values = __riscv_vadd_vv_u8m4(
+                __riscv_vand_vx_u8m4(values, 0x33, vl),
+                __riscv_vand_vx_u8m4(shifted, 0x33, vl), vl);
+            values = __riscv_vand_vx_u8m4(
+                __riscv_vadd_vv_u8m4(values,
+                    __riscv_vsrl_vx_u8m4(values, 4, vl), vl), 0x0f, vl);
+            vuint16m1_t zero = __riscv_vmv_v_x_u16m1(0, 1);
+            vuint16m1_t sum = __riscv_vredsum_vs_u16m8_u16m1(
+                __riscv_vzext_vf2_u16m8(values, vl), zero, vl);
+            uint16_t partial;
+
+            __riscv_vse16_v_u16m1(&partial, sum, 1);
+            bits += partial;
+            p += vl;
+        }
+        count -= block;
+    }
+    return bits;
+}
+
+/* K1's e8,m8 path cannot widen into an m16 accumulator.  Use the RVV 1.0
+ * widening reduction instead: it removes the per-lane accumulator update and
+ * is measurably faster from 448 bytes upward on vlenb=32. */
+#if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+static __attribute__((noinline)) long long redisPopCountRvvM8(const unsigned char *p, long count) {
+    long long bits = 0;
+
+    while (count) {
+        size_t avl = count > 8192 ? 8192 : (size_t)count;
+        size_t vl = __riscv_vsetvl_e8m8(avl);
+        vuint8m8_t bytes = __riscv_vle8_v_u8m8(p, vl);
+        vuint8m8_t shifted = __riscv_vsrl_vx_u8m8(bytes, 1, vl);
+        vuint8m8_t values = __riscv_vsub_vv_u8m8(bytes,
+            __riscv_vand_vx_u8m8(shifted, 0x55, vl), vl);
+        vuint16m1_t zero = __riscv_vmv_v_x_u16m1(0, 1);
+        uint16_t partial;
+
+        shifted = __riscv_vsrl_vx_u8m8(values, 2, vl);
+        values = __riscv_vadd_vv_u8m8(
+            __riscv_vand_vx_u8m8(values, 0x33, vl),
+            __riscv_vand_vx_u8m8(shifted, 0x33, vl), vl);
+        values = __riscv_vand_vx_u8m8(
+            __riscv_vadd_vv_u8m8(values,
+                __riscv_vsrl_vx_u8m8(values, 4, vl), vl), 0x0f, vl);
+
+        __riscv_vse16_v_u16m1(&partial,
+            __riscv_vwredsumu_vs_u8m8_u16m1(values, zero, vl), 1);
+        bits += partial;
+        p += vl;
+        count -= (long)vl;
+    }
+    return bits;
+}
+#endif
+
+/* VLEN512 has enough lanes to keep byte popcounts in a u16 accumulator.
+ * Reduce once per 4 KiB block instead of once per vector. */
+static __attribute__((noinline)) long long redisPopCountRvvAccumM1(const unsigned char *p, long count) {
+    long long bits = 0;
+
+    while (count) {
+        size_t block = count > 4096 ? 4096 : (size_t)count;
+        size_t vlmax = __riscv_vsetvl_e8m1(block);
+        size_t full = block - block % vlmax;
+        size_t done = 0;
+        vuint16m2_t acc = __riscv_vmv_v_x_u16m2(0, vlmax);
+
+        while (done < full) {
+            vuint8m1_t bytes = __riscv_vle8_v_u8m1(p, vlmax);
+            vuint8m1_t shifted = __riscv_vsrl_vx_u8m1(bytes, 1, vlmax);
+            vuint8m1_t values = __riscv_vsub_vv_u8m1(bytes,
+                __riscv_vand_vx_u8m1(shifted, 0x55, vlmax), vlmax);
+            shifted = __riscv_vsrl_vx_u8m1(values, 2, vlmax);
+            values = __riscv_vadd_vv_u8m1(
+                __riscv_vand_vx_u8m1(values, 0x33, vlmax),
+                __riscv_vand_vx_u8m1(shifted, 0x33, vlmax), vlmax);
+            values = __riscv_vand_vx_u8m1(
+                __riscv_vadd_vv_u8m1(values,
+                    __riscv_vsrl_vx_u8m1(values, 4, vlmax), vlmax), 0x0f, vlmax);
+            acc = __riscv_vadd_vv_u16m2(acc,
+                __riscv_vzext_vf2_u16m2(values, vlmax), vlmax);
+            p += vlmax;
+            done += vlmax;
+        }
+
+        if (full) {
+            vuint16m1_t zero = __riscv_vmv_v_x_u16m1(0, 1);
+            vuint16m1_t sum = __riscv_vredsum_vs_u16m2_u16m1(acc, zero, vlmax);
+            uint16_t partial;
+            __riscv_vse16_v_u16m1(&partial, sum, 1);
+            bits += partial;
+        }
+
+        if (full < block) {
+            size_t vl = __riscv_vsetvl_e8m1(block - full);
+            vuint8m1_t bytes = __riscv_vle8_v_u8m1(p, vl);
+            vuint8m1_t shifted = __riscv_vsrl_vx_u8m1(bytes, 1, vl);
+            vuint8m1_t values = __riscv_vsub_vv_u8m1(bytes,
+                __riscv_vand_vx_u8m1(shifted, 0x55, vl), vl);
+            shifted = __riscv_vsrl_vx_u8m1(values, 2, vl);
+            values = __riscv_vadd_vv_u8m1(
+                __riscv_vand_vx_u8m1(values, 0x33, vl),
+                __riscv_vand_vx_u8m1(shifted, 0x33, vl), vl);
+            values = __riscv_vand_vx_u8m1(
+                __riscv_vadd_vv_u8m1(values,
+                    __riscv_vsrl_vx_u8m1(values, 4, vl), vl), 0x0f, vl);
+            vuint16m1_t zero = __riscv_vmv_v_x_u16m1(0, 1);
+            vuint16m1_t sum = __riscv_vredsum_vs_u16m2_u16m1(
+                __riscv_vzext_vf2_u16m2(values, vl), zero, vl);
+            uint16_t partial;
+            __riscv_vse16_v_u16m1(&partial, sum, 1);
+            bits += partial;
+            p += vl;
+        }
+        count -= block;
+    }
+    return bits;
+}
+
+/* RVV popcount for large bitmap ranges. Each vector chunk is capped so its
+ * u16 reduction cannot overflow, while vsetvl keeps the implementation VLEN
+ * independent. */
+static __attribute__((noinline)) long long redisPopCountRvv(const unsigned char *p, long count) {
+    long long bits = 0;
+
+    if (count < 128) return redisPopcount((void *)p,count);
+
+    if (redisRvvVlenBytes() == 32 && count >= 448) {
+#if defined(__riscv_v_intrinsic) && __riscv_v_intrinsic >= 12000
+        return redisPopCountRvvM8(p, count);
+#endif
+    }
+
+    if (redisRvvVlenBytes() == 32 && count >= 384)
+        return redisPopCountRvvAccumM4(p, count);
+
+    /* The wider group wins on VLEN 128/256, while the VLEN 512
+     * backend has lower reduction cost with m1. Keep the choice runtime
+     * adaptive instead of making a wide-LMUL assumption for every VLEN. */
+    if (redisRvvVlenBytes() >= 64) return redisPopCountRvvAccumM1(p, count);
+
+    while (count) {
+        size_t avl = count > 4096 ? 4096 : (size_t)count;
+        size_t vl = __riscv_vsetvl_e8m4(avl);
+        vuint8m4_t bytes = __riscv_vle8_v_u8m4(p,vl);
+        vuint8m4_t shifted = __riscv_vsrl_vx_u8m4(bytes,1,vl);
+        vuint8m4_t values = __riscv_vsub_vv_u8m4(bytes,__riscv_vand_vx_u8m4(shifted,0x55,vl),vl);
+        vuint16m1_t zero = __riscv_vmv_v_x_u16m1(0,1);
+        uint16_t partial;
+
+        shifted = __riscv_vsrl_vx_u8m4(values,2,vl);
+        values = __riscv_vadd_vv_u8m4(__riscv_vand_vx_u8m4(values,0x33,vl),__riscv_vand_vx_u8m4(shifted,0x33,vl),vl);
+        values = __riscv_vand_vx_u8m4(__riscv_vadd_vv_u8m4(values,__riscv_vsrl_vx_u8m4(values,4,vl),vl),0x0f,vl);
+
+        vuint16m8_t widened = __riscv_vzext_vf2_u16m8(values,vl);
+        vuint16m1_t sum = __riscv_vredsum_vs_u16m8_u16m1(widened,zero,vl);
+        __riscv_vse16_v_u16m1(&partial,sum,1);
+
+        bits += partial;
+        p += vl;
+        count -= vl;
+    }
+    return bits;
+}
+#endif
 
 #ifdef HAVE_AARCH64_NEON
 /* AArch64 optimized popcount implementation.
@@ -329,7 +552,7 @@ long long redisPopCountAvx2(void *s, long count) {
 
     /* Use separate counters to avoid dependencies, similar to regular redisPopcount */
     uint64_t cnt[4];
-    memset(cnt, 0, sizeof(cnt));
+    S2603_MEMSET(cnt, 0, sizeof(cnt));
 
     /* Process 32 bytes at a time using POPCNT on 64-bit chunks */
     while (count >= 32) {
@@ -365,6 +588,13 @@ long long redisPopCountAvx2(void *s, long count) {
 
 /* Automatically select the best available popcount implementation */
 static inline long long redisPopcountAuto(const unsigned char *p, long count) {
+    int use_rvv = 0;
+
+#ifdef __riscv_vector
+    use_rvv = redisRvvUse(count,128);
+#endif
+    redisRvvCoverageRecord(REDIS_RVV_COVERAGE_BITCOUNT, count, use_rvv);
+
 #ifdef HAVE_AVX512
     if (BITOPS_USE_AVX512_POPCOUNT) {
         return redisPopCountAvx512((void*)p, count);
@@ -375,12 +605,46 @@ static inline long long redisPopcountAuto(const unsigned char *p, long count) {
         return redisPopCountAvx2((void*)p, count);
     }
 #endif
+#ifdef __riscv_vector
+    if (use_rvv) return redisPopCountRvv(p,count);
+#endif
 #ifdef HAVE_AARCH64_NEON
     return redisPopCountAarch64((void*)p, count);
 #else
     return redisPopcount((void*)p, count);
 #endif
 }
+
+#ifdef __riscv_vector
+/* Scan whole bytes with RVV, then use the original bit order within the
+ * matching byte. The scalar path remains preferable for short inputs. */
+static __attribute__((noinline)) long long redisBitposRvv(const unsigned char *p, unsigned long count, int bit) {
+    const unsigned char skipval = bit ? 0 : UCHAR_MAX;
+    long long pos = 0;
+
+    while (count) {
+        size_t vl = __riscv_vsetvl_e8m8(count);
+        vuint8m8_t bytes = __riscv_vle8_v_u8m8(p,vl);
+        vbool1_t matches = __riscv_vmsne_vx_u8m8_b1(bytes,skipval,vl);
+        long offset = __riscv_vfirst_m_b1(matches,vl);
+
+        if (offset >= 0) {
+            unsigned char byte = p[offset];
+            unsigned char one = 0x80;
+
+            while (((one & byte) != 0) != bit) {
+                one >>= 1;
+                pos++;
+            }
+            return pos + offset * 8;
+        }
+        p += vl;
+        count -= vl;
+        pos += vl * 8;
+    }
+    return bit ? -1 : pos;
+}
+#endif
 
 /* Return the position of the first bit set to one (if 'bit' is 1) or
  * zero (if 'bit' is 0) in the bitmap starting at 's' and long 'count' bytes.
@@ -396,6 +660,16 @@ long long redisBitpos(void *s, unsigned long count, int bit) {
     long long pos = 0; /* Position of bit, to return to the caller. */
     unsigned long j;
     int found;
+    int use_rvv = 0;
+
+#ifdef __riscv_vector
+    use_rvv = redisRvvUse(count,128);
+#endif
+    redisRvvCoverageRecord(REDIS_RVV_COVERAGE_BITPOS, count, use_rvv);
+
+#ifdef __riscv_vector
+    if (use_rvv) return redisBitposRvv(s,count,bit);
+#endif
 
     /* Process whole words first, seeking for first word that is not
      * all ones or all zeros respectively if we are looking for zeros
@@ -703,6 +977,207 @@ void printBits(unsigned char *p, unsigned long count) {
 #define BITFIELDOP_GET 0
 #define BITFIELDOP_SET 1
 #define BITFIELDOP_INCRBY 2
+
+#ifdef __riscv_vector
+/* K1's e8,m8 helper is already faster than the safe word fallback at 64B.
+ * Keep two VLENs as the floor on wider implementations so the short-path
+ * decision remains VLEN-scaled without changing the generic gate. */
+static inline int redisBitopRvvUse(size_t len) {
+    size_t vlen = redisRvvVlenBytes();
+    size_t minimum = 64;
+
+    if (vlen > minimum / 2)
+        minimum = vlen * 2;
+    return vlen != 0 && len >= minimum;
+}
+
+static inline unsigned redisBitopRvvLmul(size_t len) {
+    size_t vlen = redisRvvVlenBytes();
+
+    if (len <= vlen * 2)
+        return 1;
+    if (len <= vlen * 4)
+        return 4;
+    return 8;
+}
+
+static inline int redisBitopRvvExtendedUse(size_t len) {
+    size_t vlen = redisRvvVlenBytes();
+    size_t minimum = vlen * 3;
+
+    if (minimum < 64)
+        minimum = 64;
+    return vlen != 0 && len >= minimum;
+}
+
+static __attribute__((noinline)) unsigned long bitopCommandRvvM1(unsigned char **src, unsigned char *res,
+        unsigned long op, unsigned long numkeys, unsigned long len) {
+    unsigned long offset = 0;
+
+    while (len) {
+        size_t vl = __riscv_vsetvl_e8m1(len);
+        vuint8m1_t value = __riscv_vle8_v_u8m1(src[0] + offset, vl);
+        unsigned long i;
+
+        for (i = 1; i < numkeys; i++) {
+            vuint8m1_t next = __riscv_vle8_v_u8m1(src[i] + offset, vl);
+            if (op == BITOP_AND)
+                value = __riscv_vand_vv_u8m1(value, next, vl);
+            else if (op == BITOP_OR)
+                value = __riscv_vor_vv_u8m1(value, next, vl);
+            else
+                value = __riscv_vxor_vv_u8m1(value, next, vl);
+        }
+        if (op == BITOP_NOT)
+            value = __riscv_vxor_vx_u8m1(value, 0xff, vl);
+        __riscv_vse8_v_u8m1(res + offset, value, vl);
+        offset += vl;
+        len -= vl;
+    }
+    return offset;
+}
+
+static __attribute__((noinline)) unsigned long bitopCommandRvvM4(unsigned char **src, unsigned char *res,
+        unsigned long op, unsigned long numkeys, unsigned long len) {
+    unsigned long offset = 0;
+
+    while (len) {
+        size_t vl = __riscv_vsetvl_e8m4(len);
+        vuint8m4_t value = __riscv_vle8_v_u8m4(src[0] + offset, vl);
+        unsigned long i;
+
+        for (i = 1; i < numkeys; i++) {
+            vuint8m4_t next = __riscv_vle8_v_u8m4(src[i] + offset, vl);
+            if (op == BITOP_AND)
+                value = __riscv_vand_vv_u8m4(value, next, vl);
+            else if (op == BITOP_OR)
+                value = __riscv_vor_vv_u8m4(value, next, vl);
+            else
+                value = __riscv_vxor_vv_u8m4(value, next, vl);
+        }
+        if (op == BITOP_NOT)
+            value = __riscv_vxor_vx_u8m4(value, 0xff, vl);
+        __riscv_vse8_v_u8m4(res + offset, value, vl);
+        offset += vl;
+        len -= vl;
+    }
+    return offset;
+}
+
+static __attribute__((noinline)) unsigned long bitopCommandRvvM4Extended(
+        unsigned char **src, unsigned char *res, unsigned long op,
+        unsigned long numkeys, unsigned long len) {
+    unsigned long offset = 0;
+
+    while (len) {
+        size_t vl = __riscv_vsetvl_e8m4(len);
+        vuint8m4_t value = __riscv_vle8_v_u8m4(src[0] + offset, vl);
+        unsigned long i;
+
+        switch (op) {
+        case BITOP_DIFF:
+        case BITOP_DIFF1:
+        case BITOP_ANDOR: {
+            vuint8m4_t disjunction = __riscv_vmv_v_x_u8m4(0, vl);
+
+            for (i = 1; i < numkeys; i++)
+                disjunction = __riscv_vor_vv_u8m4(disjunction,
+                    __riscv_vle8_v_u8m4(src[i] + offset, vl), vl);
+            if (op == BITOP_DIFF)
+                value = __riscv_vand_vv_u8m4(value,
+                    __riscv_vxor_vx_u8m4(disjunction, 0xff, vl), vl);
+            else if (op == BITOP_DIFF1)
+                value = __riscv_vand_vv_u8m4(
+                    __riscv_vxor_vx_u8m4(value, 0xff, vl), disjunction, vl);
+            else
+                value = __riscv_vand_vv_u8m4(value, disjunction, vl);
+            break;
+        }
+        case BITOP_ONE: {
+            vuint8m4_t common_bits = __riscv_vmv_v_x_u8m4(0, vl);
+
+            for (i = 1; i < numkeys; i++) {
+                vuint8m4_t next = __riscv_vle8_v_u8m4(src[i] + offset, vl);
+                common_bits = __riscv_vor_vv_u8m4(common_bits,
+                    __riscv_vand_vv_u8m4(value, next, vl), vl);
+                value = __riscv_vxor_vv_u8m4(value, next, vl);
+            }
+            value = __riscv_vand_vv_u8m4(value,
+                __riscv_vxor_vx_u8m4(common_bits, 0xff, vl), vl);
+            break;
+        }
+        default:
+            break;
+        }
+        __riscv_vse8_v_u8m4(res + offset, value, vl);
+        offset += vl;
+        len -= vl;
+    }
+    return offset;
+}
+
+/* Process the common prefix of basic BITOP source strings with VLEN-independent
+ * byte vectors. Basic operations use the selected LMUL; extended operations
+ * use the m4 path when their longer-input gate is met. */
+static __attribute__((noinline)) unsigned long bitopCommandRvv(unsigned char **src, unsigned char *res,
+        unsigned long op, unsigned long numkeys, unsigned long len) {
+    unsigned long offset = 0;
+
+    while (len) {
+        size_t vl = __riscv_vsetvl_e8m8(len);
+        vuint8m8_t value = __riscv_vle8_v_u8m8(src[0] + offset,vl);
+        unsigned long i;
+
+        switch (op) {
+        case BITOP_AND:
+            for (i = 1; i < numkeys; i++)
+                value = __riscv_vand_vv_u8m8(value,__riscv_vle8_v_u8m8(src[i] + offset,vl),vl);
+            break;
+        case BITOP_OR:
+            for (i = 1; i < numkeys; i++)
+                value = __riscv_vor_vv_u8m8(value,__riscv_vle8_v_u8m8(src[i] + offset,vl),vl);
+            break;
+        case BITOP_XOR:
+            for (i = 1; i < numkeys; i++)
+                value = __riscv_vxor_vv_u8m8(value,__riscv_vle8_v_u8m8(src[i] + offset,vl),vl);
+            break;
+        case BITOP_NOT:
+            value = __riscv_vxor_vx_u8m8(value,0xff,vl);
+            break;
+        case BITOP_DIFF:
+        case BITOP_DIFF1:
+        case BITOP_ANDOR: {
+            vuint8m8_t disjunction = __riscv_vmv_v_x_u8m8(0,vl);
+
+            for (i = 1; i < numkeys; i++)
+                disjunction = __riscv_vor_vv_u8m8(disjunction,__riscv_vle8_v_u8m8(src[i] + offset,vl),vl);
+            if (op == BITOP_DIFF)
+                value = __riscv_vand_vv_u8m8(value,__riscv_vxor_vx_u8m8(disjunction,0xff,vl),vl);
+            else if (op == BITOP_DIFF1)
+                value = __riscv_vand_vv_u8m8(__riscv_vxor_vx_u8m8(value,0xff,vl),disjunction,vl);
+            else
+                value = __riscv_vand_vv_u8m8(value,disjunction,vl);
+            break;
+        }
+        case BITOP_ONE: {
+            vuint8m8_t common_bits = __riscv_vmv_v_x_u8m8(0,vl);
+
+            for (i = 1; i < numkeys; i++) {
+                vuint8m8_t next = __riscv_vle8_v_u8m8(src[i] + offset,vl);
+                common_bits = __riscv_vor_vv_u8m8(common_bits,__riscv_vand_vv_u8m8(value,next,vl),vl);
+                value = __riscv_vxor_vv_u8m8(value,next,vl);
+            }
+            value = __riscv_vand_vv_u8m8(value,__riscv_vxor_vx_u8m8(common_bits,0xff,vl),vl);
+            break;
+        }
+        }
+        __riscv_vse8_v_u8m8(res + offset,value,vl);
+        offset += vl;
+        len -= vl;
+    }
+    return offset;
+}
+#endif
 
 /* This helper function used by GETBIT / SETBIT parses the bit offset argument
  * making sure an error is returned if it is negative or if it overflows
@@ -1230,6 +1705,136 @@ unsigned long bitopCommandAVX512(unsigned char **keys, unsigned char *res,
 }
 #endif /* HAVE_AVX512 */
 
+/* The explicit RVV helper is safe for unaligned byte vectors. Keep GCC from
+ * auto-vectorizing the unrelated legacy unsigned-long fallback: on X60 that
+ * generated vector path traps on fuzzed unaligned BITOP inputs. */
+#if defined(__riscv_vector) && defined(__GNUC__)
+#define REDIS_RVV_NO_AUTOVECTORIZE __attribute__((optimize("no-tree-vectorize")))
+#else
+#define REDIS_RVV_NO_AUTOVECTORIZE
+#endif
+
+#if !defined(USE_ALIGNED_ACCESS)
+static inline unsigned long bitopLoadWordUnaligned(const unsigned char *p) {
+    unsigned long value;
+    S2603_MEMCPY(&value, p, sizeof(value));
+    return value;
+}
+
+static inline void bitopStoreWordUnaligned(unsigned char *p, unsigned long value) {
+    S2603_MEMCPY(p, &value, sizeof(value));
+}
+
+/* Keep GCC from re-vectorizing the legacy scalar fallback on RISC-V. The
+ * explicit RVV helper stays in its own function and still emits vector code. */
+static REDIS_RVV_NO_AUTOVECTORIZE unsigned long bitopCommandScalarWordFallback(
+        unsigned char **src, unsigned char *res, unsigned long op,
+        unsigned long numkeys, unsigned long minlen) {
+    const size_t word_bytes = sizeof(unsigned long);
+    const size_t chunk_bytes = word_bytes * 4;
+    unsigned long processed = 0;
+    unsigned long i;
+
+    if (minlen < chunk_bytes) return 0;
+
+    if (op != BITOP_DIFF && op != BITOP_DIFF1 && op != BITOP_ANDOR)
+        S2603_MEMCPY(res, src[0], minlen);
+
+    while (minlen >= chunk_bytes) {
+        unsigned char *out = res + processed;
+        const unsigned char *first = src[0] + processed;
+        unsigned long r0, r1, r2, r3;
+
+        if (op == BITOP_DIFF || op == BITOP_DIFF1 || op == BITOP_ANDOR) {
+            unsigned long d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+
+            for (i = 1; i < numkeys; i++) {
+                const unsigned char *key = src[i] + processed;
+                d0 |= bitopLoadWordUnaligned(key + word_bytes * 0);
+                d1 |= bitopLoadWordUnaligned(key + word_bytes * 1);
+                d2 |= bitopLoadWordUnaligned(key + word_bytes * 2);
+                d3 |= bitopLoadWordUnaligned(key + word_bytes * 3);
+            }
+
+            r0 = bitopLoadWordUnaligned(first + word_bytes * 0);
+            r1 = bitopLoadWordUnaligned(first + word_bytes * 1);
+            r2 = bitopLoadWordUnaligned(first + word_bytes * 2);
+            r3 = bitopLoadWordUnaligned(first + word_bytes * 3);
+
+            if (op == BITOP_DIFF) {
+                r0 &= ~d0; r1 &= ~d1; r2 &= ~d2; r3 &= ~d3;
+            } else if (op == BITOP_DIFF1) {
+                r0 = ~r0 & d0; r1 = ~r1 & d1; r2 = ~r2 & d2; r3 = ~r3 & d3;
+            } else {
+                r0 &= d0; r1 &= d1; r2 &= d2; r3 &= d3;
+            }
+        } else {
+            r0 = bitopLoadWordUnaligned(out + word_bytes * 0);
+            r1 = bitopLoadWordUnaligned(out + word_bytes * 1);
+            r2 = bitopLoadWordUnaligned(out + word_bytes * 2);
+            r3 = bitopLoadWordUnaligned(out + word_bytes * 3);
+
+            if (op == BITOP_AND) {
+                for (i = 1; i < numkeys; i++) {
+                    const unsigned char *key = src[i] + processed;
+                    r0 &= bitopLoadWordUnaligned(key + word_bytes * 0);
+                    r1 &= bitopLoadWordUnaligned(key + word_bytes * 1);
+                    r2 &= bitopLoadWordUnaligned(key + word_bytes * 2);
+                    r3 &= bitopLoadWordUnaligned(key + word_bytes * 3);
+                }
+            } else if (op == BITOP_OR) {
+                for (i = 1; i < numkeys; i++) {
+                    const unsigned char *key = src[i] + processed;
+                    r0 |= bitopLoadWordUnaligned(key + word_bytes * 0);
+                    r1 |= bitopLoadWordUnaligned(key + word_bytes * 1);
+                    r2 |= bitopLoadWordUnaligned(key + word_bytes * 2);
+                    r3 |= bitopLoadWordUnaligned(key + word_bytes * 3);
+                }
+            } else if (op == BITOP_XOR) {
+                for (i = 1; i < numkeys; i++) {
+                    const unsigned char *key = src[i] + processed;
+                    r0 ^= bitopLoadWordUnaligned(key + word_bytes * 0);
+                    r1 ^= bitopLoadWordUnaligned(key + word_bytes * 1);
+                    r2 ^= bitopLoadWordUnaligned(key + word_bytes * 2);
+                    r3 ^= bitopLoadWordUnaligned(key + word_bytes * 3);
+                }
+            } else if (op == BITOP_NOT) {
+                r0 = ~r0; r1 = ~r1; r2 = ~r2; r3 = ~r3;
+            } else if (op == BITOP_ONE) {
+                unsigned long common0 = 0, common1 = 0, common2 = 0, common3 = 0;
+
+                for (i = 1; i < numkeys; i++) {
+                    const unsigned char *key = src[i] + processed;
+                    unsigned long next0 = bitopLoadWordUnaligned(key + word_bytes * 0);
+                    unsigned long next1 = bitopLoadWordUnaligned(key + word_bytes * 1);
+                    unsigned long next2 = bitopLoadWordUnaligned(key + word_bytes * 2);
+                    unsigned long next3 = bitopLoadWordUnaligned(key + word_bytes * 3);
+
+                    common0 |= (r0 & next0);
+                    common1 |= (r1 & next1);
+                    common2 |= (r2 & next2);
+                    common3 |= (r3 & next3);
+
+                    r0 ^= next0; r1 ^= next1; r2 ^= next2; r3 ^= next3;
+                }
+
+                r0 &= ~common0; r1 &= ~common1; r2 &= ~common2; r3 &= ~common3;
+            }
+        }
+
+        bitopStoreWordUnaligned(out + word_bytes * 0, r0);
+        bitopStoreWordUnaligned(out + word_bytes * 1, r1);
+        bitopStoreWordUnaligned(out + word_bytes * 2, r2);
+        bitopStoreWordUnaligned(out + word_bytes * 3, r3);
+
+        processed += chunk_bytes;
+        minlen -= chunk_bytes;
+    }
+
+    return processed;
+}
+#endif
+
 /* BITOP op_name target_key src_key1 src_key2 src_key3 ... src_keyN */
 REDIS_NO_SANITIZE("alignment")
 void bitopCommand(client *c) {
@@ -1319,6 +1924,9 @@ void bitopCommand(client *c) {
         unsigned char output, byte, disjunction, common_bits;
         unsigned long i;
         int useAVX = 0;
+        int recordBasicBitop = (op == BITOP_AND || op == BITOP_OR || op == BITOP_XOR || op == BITOP_NOT);
+        int use_rvv_basic = 0;
+        int use_rvv_extended = 0;
 
         /* Number of bytes processed from each source key */
         j = 0;
@@ -1345,6 +1953,56 @@ void bitopCommand(client *c) {
         }
 #endif
 
+        if (recordBasicBitop) {
+#ifdef __riscv_vector
+            use_rvv_basic = !useAVX && redisBitopRvvUse(minlen);
+#endif
+            redisRvvCoverageRecord(REDIS_RVV_COVERAGE_BITOP_BASIC, minlen,
+                use_rvv_basic);
+        }
+
+#ifdef __riscv_vector
+        if (!recordBasicBitop)
+            use_rvv_extended = !useAVX && redisBitopRvvExtendedUse(minlen);
+#endif
+        if (!recordBasicBitop)
+            redisRvvCoverageRecord(REDIS_RVV_COVERAGE_BITOP_EXTENDED, minlen,
+                use_rvv_extended);
+
+#ifdef __riscv_vector
+        if (use_rvv_basic) {
+            switch (redisBitopRvvLmul(minlen)) {
+            case 1:
+                j = bitopCommandRvvM1(src,res,op,numkeys,minlen);
+                break;
+            case 4:
+                j = bitopCommandRvvM4(src,res,op,numkeys,minlen);
+                break;
+            default:
+                j = bitopCommandRvv(src,res,op,numkeys,minlen);
+                break;
+            }
+
+            serverAssert(minlen >= j);
+            minlen -= j;
+
+            useAVX = 1;
+        }
+
+        /* The m8 helper also implements DIFF/DIFF1/ANDOR/ONE.  Those
+         * operations keep their scalar tail and only use RVV for the common
+         * prefix; unlike the basic path they do not use the short-LMUL split. */
+        if (use_rvv_extended) {
+            if (redisBitopRvvLmul(minlen) == 4)
+                j = bitopCommandRvvM4Extended(src, res, op, numkeys, minlen);
+            else
+                j = bitopCommandRvv(src, res, op, numkeys, minlen);
+            serverAssert(minlen >= j);
+            minlen -= j;
+            useAVX = 1;
+        }
+#endif
+
 #if !defined(USE_ALIGNED_ACCESS)
         /* If no SIMD path was used (no AVX2/AVX512), fall back 
          * to a word-at-a-time fast path that is still much better 
@@ -1352,150 +2010,8 @@ void bitopCommand(client *c) {
          * it would cause GCC to emit multiple-word load/store ops
          * not supported even on ARM >= v6. */
         if (!useAVX && minlen >= sizeof(unsigned long)*4) {
-
-            unsigned long **lp = (unsigned long**)src;
-            unsigned long *lres = (unsigned long*) res;
-
-            /* Index over the unsigned long version of the source keys */
-            size_t k = 0;
-
-            /* Unlike other operations that do the same with all source keys
-             * DIFF, DIFF1 and ANDOR all compute the disjunction of all the
-             * source keys but the first one. We first store that disjunction
-             * in `lres` and later compute the final operation using the first
-             * source key. */
-            if (op != BITOP_DIFF && op != BITOP_DIFF1 && op != BITOP_ANDOR)
-                memcpy(lres,src[0],minlen);
-
-            /* Different branches per different operations for speed (sorry). */
-            if (op == BITOP_AND) {
-                while(minlen >= sizeof(unsigned long)*4) {
-                    for (i = 1; i < numkeys; i++) {
-                        lres[0] &= lp[i][k+0];
-                        lres[1] &= lp[i][k+1];
-                        lres[2] &= lp[i][k+2];
-                        lres[3] &= lp[i][k+3];
-                    }
-                    k+=4;
-                    lres+=4;
-                    j += sizeof(unsigned long)*4;
-                    minlen -= sizeof(unsigned long)*4;
-                }
-            } else if (op == BITOP_OR) {
-                while(minlen >= sizeof(unsigned long)*4) {
-                    for (i = 1; i < numkeys; i++) {
-                        lres[0] |= lp[i][k+0];
-                        lres[1] |= lp[i][k+1];
-                        lres[2] |= lp[i][k+2];
-                        lres[3] |= lp[i][k+3];
-                    }
-                    k+=4;
-                    lres+=4;
-                    j += sizeof(unsigned long)*4;
-                    minlen -= sizeof(unsigned long)*4;
-                }
-            } else if (op == BITOP_XOR) {
-                while(minlen >= sizeof(unsigned long)*4) {
-                    for (i = 1; i < numkeys; i++) {
-                        lres[0] ^= lp[i][k+0];
-                        lres[1] ^= lp[i][k+1];
-                        lres[2] ^= lp[i][k+2];
-                        lres[3] ^= lp[i][k+3];
-                    }
-                    k+=4;
-                    lres+=4;
-                    j += sizeof(unsigned long)*4;
-                    minlen -= sizeof(unsigned long)*4;
-                }
-            } else if (op == BITOP_NOT) {
-                while(minlen >= sizeof(unsigned long)*4) {
-                    lres[0] = ~lres[0];
-                    lres[1] = ~lres[1];
-                    lres[2] = ~lres[2];
-                    lres[3] = ~lres[3];
-                    lres+=4;
-                    j += sizeof(unsigned long)*4;
-                    minlen -= sizeof(unsigned long)*4;
-                }
-            } else if (op == BITOP_DIFF || op == BITOP_DIFF1 || op == BITOP_ANDOR) {
-                size_t processed = 0;
-                while(minlen >= sizeof(unsigned long)*4) {
-                    for (i = 1; i < numkeys; i++) {
-                        lres[0] |= lp[i][k+0];
-                        lres[1] |= lp[i][k+1];
-                        lres[2] |= lp[i][k+2];
-                        lres[3] |= lp[i][k+3];
-                    }
-                    k+=4;
-                    lres+=4;
-                    j += sizeof(unsigned long)*4;
-                    minlen -= sizeof(unsigned long)*4;
-                    processed += sizeof(unsigned long)*4;
-                }
-
-                lres = (unsigned long*) res;
-                unsigned long *first_key = (unsigned long*)src[0];
-                switch (op) {
-                case BITOP_DIFF:
-                    for (i = 0; i < processed; i += sizeof(unsigned long)*4) {
-                        lres[0] = (first_key[0] & ~lres[0]);
-                        lres[1] = (first_key[1] & ~lres[1]);
-                        lres[2] = (first_key[2] & ~lres[2]);
-                        lres[3] = (first_key[3] & ~lres[3]);
-                        lres+=4;
-                        first_key += 4;
-                    }
-                    break;
-                case BITOP_DIFF1:
-                    for (i = 0; i < processed; i += sizeof(unsigned long)*4) {
-                        lres[0] = (~first_key[0] & lres[0]);
-                        lres[1] = (~first_key[1] & lres[1]);
-                        lres[2] = (~first_key[2] & lres[2]);
-                        lres[3] = (~first_key[3] & lres[3]);
-                        lres+=4;
-                        first_key += 4;
-                    }
-                    break;
-                case BITOP_ANDOR:
-                    for (i = 0; i < processed; i += sizeof(unsigned long)*4) {
-                        lres[0] = (first_key[0] & lres[0]);
-                        lres[1] = (first_key[1] & lres[1]);
-                        lres[2] = (first_key[2] & lres[2]);
-                        lres[3] = (first_key[3] & lres[3]);
-                        lres+=4;
-                        first_key += 4;
-                    }
-                    break;
-                }
-            } else if (op == BITOP_ONE) {
-                unsigned long lcommon_bits[4];
-
-                while(minlen >= sizeof(unsigned long)*4) {
-                    memset(lcommon_bits, 0, sizeof(lcommon_bits));
-
-                    for (i = 1; i < numkeys; i++) {
-                        lcommon_bits[0] |= (lres[0] & lp[i][k+0]);
-                        lcommon_bits[1] |= (lres[1] & lp[i][k+1]);
-                        lcommon_bits[2] |= (lres[2] & lp[i][k+2]);
-                        lcommon_bits[3] |= (lres[3] & lp[i][k+3]);
-
-                        lres[0] ^= lp[i][k+0];
-                        lres[1] ^= lp[i][k+1];
-                        lres[2] ^= lp[i][k+2];
-                        lres[3] ^= lp[i][k+3];
-                    }
-
-                    lres[0] &= ~lcommon_bits[0];
-                    lres[1] &= ~lcommon_bits[1];
-                    lres[2] &= ~lcommon_bits[2];
-                    lres[3] &= ~lcommon_bits[3];
-
-                    k+=4;
-                    lres+=4;
-                    j += sizeof(unsigned long)*4;
-                    minlen -= sizeof(unsigned long)*4;
-                }
-            }
+            j = bitopCommandScalarWordFallback(src, res, op, numkeys, minlen);
+            minlen -= j;
         }
 #endif /* !defined(USE_ALIGNED_ACCESS) */
 
@@ -1612,6 +2128,7 @@ void bitopCommand(client *c) {
     }
     addReplyLongLong(c,maxlen); /* Return the output string length in bytes. */
 }
+#undef REDIS_RVV_NO_AUTOVECTORIZE
 
 /* BITCOUNT key [start end [BIT|BYTE]] */
 void bitcountCommand(client *c) {
@@ -2079,7 +2596,7 @@ void bitfieldGeneric(client *c, int flags) {
              * copy up to 9 bytes to a local buffer, so that we can easily
              * execute up to 64 bit operations that are at actual string
              * object boundaries. */
-            memset(buf,0,9);
+            S2603_MEMSET(buf,0,9);
             int i;
             uint64_t byte = thisop->offset >> 3;
             for (i = 0; i < 9; i++) {

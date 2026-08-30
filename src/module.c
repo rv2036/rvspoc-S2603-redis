@@ -851,13 +851,13 @@ void modulePostExecutionUnitOperations(void) {
 /* Free the context after the user function was called. */
 void moduleFreeContext(RedisModuleCtx *ctx) {
     /* See comment in moduleCreateContext */
-    if (!(ctx->flags & (REDISMODULE_CTX_THREAD_SAFE|REDISMODULE_CTX_COMMAND))) {
+    if (unlikely(!(ctx->flags & (REDISMODULE_CTX_THREAD_SAFE|REDISMODULE_CTX_COMMAND)))) {
         exitExecutionUnit();
         postExecutionUnitOperations();
     }
     autoMemoryCollect(ctx);
     poolAllocRelease(ctx);
-    if (ctx->postponed_arrays) {
+    if (unlikely(ctx->postponed_arrays)) {
         zfree(ctx->postponed_arrays);
         ctx->postponed_arrays_count = 0;
         serverLog(LL_WARNING,
@@ -871,9 +871,9 @@ void moduleFreeContext(RedisModuleCtx *ctx) {
      * If this context created a new client (e.g detached context), we free it.
      * If the client is assigned manually, e.g ctx->client = someClientInstance,
      * none of these flags will be set and we do not attempt to free it. */
-    if (ctx->flags & REDISMODULE_CTX_TEMP_CLIENT)
+    if (unlikely(ctx->flags & REDISMODULE_CTX_TEMP_CLIENT))
         moduleReleaseTempClient(ctx->client);
-    else if (ctx->flags & REDISMODULE_CTX_NEW_CLIENT)
+    else if (unlikely(ctx->flags & REDISMODULE_CTX_NEW_CLIENT))
         freeClient(ctx->client);
 }
 
@@ -924,9 +924,9 @@ void moduleCreateContext(RedisModuleCtx *out_ctx, RedisModule *module, int ctx_f
     out_ctx->getapifuncptr = (void*)(unsigned long)&RM_GetApi;
     out_ctx->module = module;
     out_ctx->flags = ctx_flags;
-    if (ctx_flags & REDISMODULE_CTX_TEMP_CLIENT)
+    if (unlikely(ctx_flags & REDISMODULE_CTX_TEMP_CLIENT))
         out_ctx->client = moduleAllocTempClient();
-    else if (ctx_flags & REDISMODULE_CTX_NEW_CLIENT)
+    else if (unlikely(ctx_flags & REDISMODULE_CTX_NEW_CLIENT))
         out_ctx->client = createClient(NULL);
 
     /* Calculate the initial yield time for long blocked contexts.
@@ -936,7 +936,7 @@ void moduleCreateContext(RedisModuleCtx *out_ctx, RedisModule *module, int ctx_f
      * sooner, and only delay the processing for clients till the busy_reply_threshold,
      * but this carries some overheads of frequently marking clients with BLOCKED_POSTPONE
      * and releasing them, i.e. if modules only block for short periods. */
-    if (server.loading)
+    if (unlikely(server.loading))
         out_ctx->next_yield_time = getMonotonicUs() + 1000000 / server.hz;
     else
         out_ctx->next_yield_time = getMonotonicUs() + server.busy_reply_threshold * 1000;
@@ -948,7 +948,7 @@ void moduleCreateContext(RedisModuleCtx *out_ctx, RedisModule *module, int ctx_f
      *    call() and in the latter we don't care about execution_nesting
      * 2. If we are running in a thread (execution_nesting will be dealt with
      *    when locking/unlocking the GIL) */
-    if (!(ctx_flags & (REDISMODULE_CTX_THREAD_SAFE|REDISMODULE_CTX_COMMAND))) {
+    if (unlikely(!(ctx_flags & (REDISMODULE_CTX_THREAD_SAFE|REDISMODULE_CTX_COMMAND)))) {
         enterExecutionUnit(1, 0);
     }
 }
@@ -976,7 +976,7 @@ void RedisModuleCommandDispatcher(client *c) {
     for (int i = 0; i < c->argc; i++) {
         /* Only do the work if the module took ownership of the object:
          * in that case the refcount is no longer 1. */
-        if (c->argv[i]->refcount > 1)
+        if (unlikely(c->argv[i]->refcount > 1))
             trimStringObjectIfNeeded(c->argv[i], 0);
     }
 }
@@ -9419,6 +9419,9 @@ int moduleHasSubscribersForKeyspaceEventWithSubkeys(int type) {
 }
 
 void firePostExecutionUnitJobs(void) {
+    if (likely(listLength(modulePostExecUnitJobs) == 0))
+        return;
+
     /* Avoid propagation of commands.
      * In that way, postExecutionUnitOperations will prevent
      * recursive calls to firePostExecutionUnitJobs.
@@ -11716,7 +11719,7 @@ int RM_UnregisterCommandFilter(RedisModuleCtx *ctx, RedisModuleCommandFilter *fi
 }
 
 void moduleCallCommandFilters(client *c) {
-    if (listLength(moduleCommandFilters) == 0) return;
+    if (likely(listLength(moduleCommandFilters) == 0)) return;
 
     listIter li;
     listNode *ln;

@@ -145,6 +145,11 @@ static void notifyKeyspaceEventImpl(int type, const char *event, robj *key, int 
     sds chan;
     robj *chanobj, *eventobj;
     char buf[24];
+
+    if (likely(!(server.notify_keyspace_events & type) &&
+               !moduleHasSubscribersForKeyspaceEvent(type)))
+        return;
+
     serverAssert(sdsEncodedObject(key));
 
     /* If any modules are interested in events, notify the module system now.

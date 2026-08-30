@@ -42,3 +42,11 @@ Makefile.dep
 .ccls-cache/*
 compile_commands.json
 redis.code-workspace
+__pycache__/
+*.pyc
+results/
+.qemu-cache/
+deps/jemalloc/conf4424
+deps/jemalloc/conf4424.file
+deps/jemalloc/confdefs.h
+deps/jemalloc/conftest.out

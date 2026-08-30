@@ -300,7 +300,7 @@ typedef struct {
  */
 int parseExtendedStringArgumentsOrReply(client *c, int start_pos, extendedStringArgs *args, int command_type) {
     /* Initialize arguments to defaults */
-    memset(args, 0, sizeof(*args));
+    S2603_MEMSET(args, 0, sizeof(*args));
     args->expire_pos = -1;
     args->unit = UNIT_SECONDS;
 
@@ -433,6 +433,23 @@ int parseExtendedStringArgumentsOrReply(client *c, int start_pos, extendedString
  *     [IFEQ <match-value>|IFNE <match-value>|IFDEQ <match-digest>|
  *      IFDNE <match-digest>]*/
 void setCommand(client *c) {
+    /* The overwhelmingly common SET key value form has no options to parse.
+     * Keep its data path out of the extended-option state machine. */
+    if (likely(c->argc == 3)) {
+        robj *key = c->argv[1];
+        c->argv[2] = tryObjectEncoding(c->argv[2]);
+        dictEntryLink link = NULL;
+        kvobj *old = lookupKeyWriteWithLink(c->db, key, &link);
+        setKeyByLink(c, c->db, key, &c->argv[2],
+                     old ? SETKEY_ALREADY_EXIST : SETKEY_DOESNT_EXIST,
+                     &link);
+        incrRefCount(c->argv[2]);
+        server.dirty++;
+        notifyKeyspaceEvent(NOTIFY_STRING, "set", key, c->db->id);
+        addReply(c, shared.ok);
+        return;
+    }
+
     extendedStringArgs args;
 
     if (parseExtendedStringArgumentsOrReply(c, 3, &args, COMMAND_SET) != C_OK) {
@@ -445,7 +462,17 @@ void setCommand(client *c) {
 
 void setnxCommand(client *c) {
     c->argv[2] = tryObjectEncoding(c->argv[2]);
-    setGenericCommand(c, OBJ_SET_NX, c->argv[1], &(c->argv[2]), NULL, 0, NULL, shared.cone, shared.czero);
+    robj *key = c->argv[1];
+    dictEntryLink link = NULL;
+    if (lookupKeyWriteWithLink(c->db, key, &link)) {
+        addReply(c, shared.czero);
+        return;
+    }
+    setKeyByLink(c, c->db, key, &c->argv[2], SETKEY_DOESNT_EXIST, &link);
+    incrRefCount(c->argv[2]);
+    server.dirty++;
+    notifyKeyspaceEvent(NOTIFY_STRING, "set", key, c->db->id);
+    addReply(c, shared.cone);
 }
 
 void setexCommand(client *c) {
@@ -464,7 +491,7 @@ int getGenericCommand(client *c) {
     if ((o = lookupKeyReadOrReply(c, c->argv[1], shared.null[c->resp])) == NULL)
         return C_OK;
 
-    if (checkType(c,o,OBJ_STRING)) {
+    if (unlikely(checkType(c,o,OBJ_STRING))) {
         return C_ERR;
     }
 
@@ -473,7 +500,16 @@ int getGenericCommand(client *c) {
 }
 
 void getCommand(client *c) {
-    getGenericCommand(c);
+    kvobj *o = lookupKeyRead(c->db, c->argv[1]);
+    if (unlikely(!o)) {
+        addReplyNull(c);
+        return;
+    }
+    if (unlikely(o->type != OBJ_STRING)) {
+        addReplyErrorObject(c, shared.wrongtypeerr);
+        return;
+    }
+    addReplyBulk(c, o);
 }
 
 /*
@@ -637,7 +673,7 @@ void setrangeCommand(client *c) {
         kv->ptr = sdsgrowzero(kv->ptr,offset+value_len);
         if (server.memory_tracking_enabled)
             updateSlotAllocSize(c->db, getKeySlot(c->argv[1]->ptr), kv, oldsize, kvobjAllocSize(kv));
-        memcpy((char*)kv->ptr+offset,value,value_len);
+        S2603_MEMCPY((char*)kv->ptr+offset,value,value_len);
         keyModified(c,c->db,c->argv[1],kv,1);
         notifyKeyspaceEvent(NOTIFY_STRING,
             "setrange",c->argv[1],c->db->id);
@@ -1027,7 +1063,7 @@ typedef struct {
 /* The parseIncrExArgumentsOrReply() function performs validation for INCREX command.
  * If there are any syntax violations C_ERR is returned else C_OK is returned. */
 static int parseIncrExArgumentsOrReply(client *c, int start_pos, incrExArgs *args) {
-    memset(args, 0, sizeof(*args));
+    S2603_MEMSET(args, 0, sizeof(*args));
     args->unit = UNIT_SECONDS;
     args->incr_ll = 1;
     args->lb_ll = LLONG_MIN;

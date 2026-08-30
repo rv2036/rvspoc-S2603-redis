@@ -6,6 +6,123 @@ start_server {tags {"protocol network"}} {
         assert_equal "PONG" [r ping]
     }
 
+    test "Inline protocol accepts a fragmented long line" {
+        set rd [redis_deferring_client]
+        set value [string repeat x 64]
+        $rd write "echo $value"
+        $rd flush
+        $rd write "\r\n"
+        $rd flush
+        assert_equal $value [$rd read]
+        $rd close
+    }
+
+    test "Multibulk count accepts CRLF split across writes" {
+        set rd [redis_deferring_client]
+        $rd write "*2\r"
+        $rd flush
+        $rd write "\n\$4\r\nECHO\r\n\$5\r\nvalue\r\n"
+        $rd flush
+        assert_equal value [$rd read]
+        $rd close
+    }
+
+    test "Multibulk bulk length accepts CRLF split across writes" {
+        set rd [redis_deferring_client]
+        $rd write "*2\r\n\$4\r\nECHO\r\n\$5\r"
+        $rd flush
+        $rd write "\nvalue\r\n"
+        $rd flush
+        assert_equal value [$rd read]
+        $rd close
+    }
+
+    test "Multibulk pipeline accepts many buffered commands" {
+        set rd [redis_deferring_client]
+        set batch ""
+        for {set i 0} {$i < 128} {incr i} {
+            set value [format "%04d" $i]
+            append batch "*2\r\n\$4\r\nECHO\r\n\$4\r\n$value\r\n"
+        }
+        $rd write $batch
+        $rd flush
+        for {set i 0} {$i < 128} {incr i} {
+            assert_equal [format "%04d" $i] [$rd read]
+        }
+        $rd close
+    }
+
+    # The bulk payload is consumed by declared length, never by scanning, so a
+    # payload containing CRLF or NUL must not be mistaken for a delimiter. This
+    # is the property the vectorized delimiter search must not break.
+    test "Bulk payload containing CRLF and NUL is length-delimited" {
+        set payload "a\r\nb\x00c\r\n\x00"
+        set rd [redis_deferring_client]
+        $rd write "*3\r\n\$3\r\nSET\r\n\$14\r\nprotobinarykey\r\n\$[string length $payload]\r\n$payload\r\n"
+        $rd flush
+        assert_equal OK [$rd read]
+        # A second command in the same buffer proves the parser resumed at the
+        # correct offset rather than at an embedded CRLF inside the payload.
+        $rd write "*2\r\n\$3\r\nGET\r\n\$14\r\nprotobinarykey\r\n"
+        $rd flush
+        assert_equal $payload [$rd read]
+        assert_equal [string length $payload] [r strlen protobinarykey]
+        $rd close
+    }
+
+    test "Bulk payload with CRLF survives a pipelined batch" {
+        set payload "x\r\ny\x00z"
+        set batch ""
+        for {set i 0} {$i < 64} {incr i} {
+            append batch "*2\r\n\$4\r\nECHO\r\n\$[string length $payload]\r\n$payload\r\n"
+        }
+        set rd [redis_deferring_client]
+        $rd write $batch
+        $rd flush
+        for {set i 0} {$i < 64} {incr i} {
+            assert_equal $payload [$rd read]
+        }
+        $rd close
+    }
+
+    if {[info exists ::env(S2603_RVV_COVERAGE)] && $::env(S2603_RVV_COVERAGE) eq "1"} {
+        test "INFO s2603 records RESP scan counters" {
+            set info [r info s2603]
+            assert_match {*# S2603*} $info
+            assert {[regexp {s2603_resp_scan_calls_total:([1-9][0-9]*)} $info]}
+        }
+
+        test "INFO s2603 records RESP RVV scan hits when RVV is compiled in" {
+            set rd [redis_deferring_client]
+            set batch ""
+            set value [string repeat x 16]
+            for {set i 0} {$i < 64} {incr i} {
+                append batch "*2\r\n\$4\r\nECHO\r\n\$16\r\n$value\r\n"
+            }
+            $rd write $batch
+            $rd flush
+            for {set i 0} {$i < 64} {incr i} {
+                assert_equal $value [$rd read]
+            }
+            $rd close
+
+            set info [r info s2603]
+            if {[regexp {s2603_compiled_with_rvv:1} $info]} {
+                assert {[regexp {s2603_resp_scan_calls_rvv:([1-9][0-9]*)} $info]}
+            } else {
+                assert {[regexp {s2603_resp_scan_calls_rvv:0} $info]}
+            }
+        }
+    }
+
+    test "Long multibulk length remains bounded" {
+        set rd [redis_deferring_client]
+        $rd write "*1\r\n\$[string repeat 1 64]\r\n"
+        $rd flush
+        assert_error "*invalid bulk length*" {$rd read}
+        $rd close
+    }
+
     test "Negative multibulk length" {
         reconnect
         r write "*-10\r\n"

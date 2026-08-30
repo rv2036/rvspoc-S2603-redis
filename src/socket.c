@@ -250,21 +250,30 @@ static void connSocketEventHandler(struct aeEventLoop *el, int fd, void *clientD
     UNUSED(fd);
     connection *conn = clientData;
 
-    if (conn->state == CONN_STATE_CONNECTING &&
-            (mask & AE_WRITABLE) && conn->conn_handler) {
+    if (unlikely(conn->state == CONN_STATE_CONNECTING &&
+            (mask & AE_WRITABLE) && conn->conn_handler)) {
 
         int conn_error = anetGetError(conn->fd);
-        if (conn_error) {
+        if (unlikely(conn_error)) {
             conn->last_errno = conn_error;
             conn->state = CONN_STATE_ERROR;
         } else {
             conn->state = CONN_STATE_CONNECTED;
         }
 
-        if (!conn->write_handler) aeDeleteFileEvent(conn->el, conn->fd, AE_WRITABLE);
+        if (likely(!conn->write_handler)) aeDeleteFileEvent(conn->el, conn->fd, AE_WRITABLE);
 
-        if (!callHandler(conn, conn->conn_handler)) return;
+        if (unlikely(!callHandler(conn, conn->conn_handler))) return;
         conn->conn_handler = NULL;
+    }
+
+    /* Most idle-client wakeups are read-only events without a write handler.
+     * Keep that case out of the barrier/read-write dispatch below. */
+    if (likely(mask == AE_READABLE && conn->read_handler &&
+               conn->write_handler == NULL &&
+               !(conn->flags & CONN_FLAG_WRITE_BARRIER))) {
+        if (!callHandler(conn, conn->read_handler)) return;
+        return;
     }
 
     /* Normally we execute the readable event first, and the writable
@@ -284,7 +293,7 @@ static void connSocketEventHandler(struct aeEventLoop *el, int fd, void *clientD
     int call_read = (mask & AE_READABLE) && conn->read_handler;
 
     /* Handle normal I/O flows */
-    if (!invert && call_read) {
+    if (likely(!invert && call_read)) {
         if (!callHandler(conn, conn->read_handler)) return;
     }
     /* Fire the writable event. */
@@ -293,7 +302,7 @@ static void connSocketEventHandler(struct aeEventLoop *el, int fd, void *clientD
     }
     /* If we have to invert the call, fire the readable event now
      * after the writable one. */
-    if (invert && call_read) {
+    if (unlikely(invert && call_read)) {
         if (!callHandler(conn, conn->read_handler)) return;
     }
 }

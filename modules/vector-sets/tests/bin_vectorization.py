@@ -1,3 +1,5 @@
+import struct
+
 from test import TestCase
 
 class BinVectorization(TestCase):
@@ -52,3 +54,20 @@ class BinVectorization(TestCase):
             # Opposite vector should have very low similarity
             assert results_dict[f'{self.test_key}:dim{dim}:item:3'] < 0.1, \
                 f"Dim {dim}: Opposite vector similarity too high: {results_dict[f'{self.test_key}:dim{dim}:item:3']}"
+
+        # Exercise the RVV u16 reduction boundary: 65536 bits occupy two
+        # 4096-byte blocks, so an all-different pair must still score zero.
+        dim = 65536
+        large_key = f'{self.test_key}:boundary'
+        positive = struct.pack(f'<{dim}f', *([1.0] * dim))
+        negative = struct.pack(f'<{dim}f', *([-1.0] * dim))
+        self.redis.execute_command('VADD', large_key, 'FP32', positive,
+                                   f'{large_key}:positive', 'BIN')
+        self.redis.execute_command('VADD', large_key, 'FP32', negative,
+                                   f'{large_key}:negative', 'BIN')
+        result = self.redis.execute_command(
+            'VSIM', large_key, 'FP32', positive, 'WITHSCORES')
+        scores = {result[i].decode(): float(result[i + 1])
+                  for i in range(0, len(result), 2)}
+        assert scores[f'{large_key}:positive'] > 0.99
+        assert scores[f'{large_key}:negative'] < 0.1

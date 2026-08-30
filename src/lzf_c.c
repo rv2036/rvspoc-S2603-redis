@@ -35,6 +35,95 @@
  */
 
 #include "lzfP.h"
+#include "rvv_mem.h"
+
+#ifdef __riscv_vector
+#include <riscv_vector.h>
+#include "rvv_runtime.h"
+
+/* MAX_REF is only 264, so a gate of vlenb*4 would keep wide VLEN on the scalar
+ * path almost always; use an LZF-specific 64B gate and choose m4 for the
+ * shorter match window, m8 for long matches.
+ *
+ * These minimums are also a correctness invariant, not just a tuning knob.
+ * The scalar loop's unrolled prologue runs whenever maxlen > 16 and compares
+ * indices 3..18 unconditionally, so for maxlen of 17 or 18 it can report a
+ * match *longer* than maxlen (up to 19). That is safe upstream -- maxlen is
+ * in_end-ip-2, i.e. it conservatively reserves two bytes that the prologue may
+ * legitimately consume -- but the vector path below stops strictly at maxlen.
+ * The two therefore only agree byte-for-byte while this gate stays above that
+ * window. Do not lower either minimum below 20: LZF output would still be
+ * valid, but it would stop being identical to the scalar encoder, which is the
+ * property the RDB differential test asserts. */
+static inline int lzfUseRvvMatch(size_t maxlen) {
+  size_t vlen = redisRvvVlenBytes();
+  size_t minimum = 64;
+
+  if (!vlen) return 0;
+  return maxlen >= minimum;
+}
+
+static inline __attribute__((noinline)) size_t lzfMatchLengthRvv(const u8 *ref, const u8 *ip, size_t maxlen) {
+  size_t matched = 3;
+  size_t remaining = maxlen - matched;
+  size_t vlen = redisRvvVlenBytes();
+
+  /* The X60 microbenchmark shows m4 winning for 64--127B matches while m8
+   * amortizes its setup cost from 128B onward. Keep the choice runtime
+   * adaptive; VLEN 128 has no m8 branch and naturally stays on m4. */
+  if (vlen >= 64 && maxlen >= 128)
+    {
+      while (remaining)
+        {
+          if (remaining < 16)
+            {
+              while (remaining && ref[matched] == ip[matched])
+                {
+                  matched++;
+                  remaining--;
+                }
+              return matched;
+            }
+          size_t vl = __riscv_vsetvl_e8m8(remaining);
+          vuint8m8_t ref_bytes = __riscv_vle8_v_u8m8(ref + matched, vl);
+          vuint8m8_t ip_bytes = __riscv_vle8_v_u8m8(ip + matched, vl);
+          vbool1_t mismatch = __riscv_vmsne_vv_u8m8_b1(ref_bytes, ip_bytes, vl);
+          long offset = __riscv_vfirst_m_b1(mismatch, vl);
+
+          if (offset >= 0)
+            return matched + offset;
+          matched += vl;
+          remaining -= vl;
+        }
+      return maxlen;
+    }
+
+  while (remaining)
+    {
+      if (remaining < 16)
+        {
+          while (remaining && ref[matched] == ip[matched])
+            {
+              matched++;
+              remaining--;
+            }
+          return matched;
+        }
+      size_t vl = __riscv_vsetvl_e8m4(remaining);
+      vuint8m4_t ref_bytes = __riscv_vle8_v_u8m4(ref + matched, vl);
+      vuint8m4_t ip_bytes = __riscv_vle8_v_u8m4(ip + matched, vl);
+      vbool2_t mismatch = __riscv_vmsne_vv_u8m4_b2(ref_bytes, ip_bytes, vl);
+      long offset = __riscv_vfirst_m_b2(mismatch, vl);
+
+      if (offset >= 0)
+        return matched + offset;
+      matched += vl;
+      remaining -= vl;
+    }
+  return maxlen;
+}
+#endif
+#include "rvv_coverage.h"
 
 #define HSIZE (1 << (HLOG))
 
@@ -102,6 +191,50 @@
 #define NO_SANITIZE_MSAN(sanitizer)
 #endif
 
+/* Return the same match-length marker used by the original scalar loop. */
+static inline size_t lzfMatchLength(const u8 *ref, const u8 *ip, size_t maxlen) {
+  size_t len = 2;
+  int use_rvv = 0;
+
+#ifdef __riscv_vector
+  use_rvv = expect_true (lzfUseRvvMatch(maxlen));
+#endif
+  redisRvvCoverageRecord(REDIS_RVV_COVERAGE_LZF_MATCH, maxlen, use_rvv);
+
+#ifdef __riscv_vector
+  if (use_rvv)
+    return lzfMatchLengthRvv(ref, ip, maxlen);
+#endif
+
+  if (expect_true (maxlen > 16))
+    {
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+      len++; if (ref [len] != ip [len]) return len;
+    }
+
+  do
+    len++;
+  while (len < maxlen && ref[len] == ip[len]);
+  return len;
+}
+
 /*
  * compressed format
  *
@@ -148,7 +281,7 @@ lzf_compress (const void *const in_data, size_t in_len,
     return 0;
 
 #if INIT_HTAB
-  memset (htab, 0, sizeof (htab));
+  S2603_MEMSET (htab, 0, sizeof (htab));
 #endif
 
   lit = 0; op++; /* start run */
@@ -189,37 +322,7 @@ lzf_compress (const void *const in_data, size_t in_len,
           op [- lit - 1] = lit - 1; /* stop run */
           op -= !lit; /* undo run if length is zero */
 
-          for (;;)
-            {
-              if (expect_true (maxlen > 16))
-                {
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                  len++; if (ref [len] != ip [len]) break;
-                }
-
-              do
-                len++;
-              while (len < maxlen && ref[len] == ip[len]);
-
-              break;
-            }
+          len = lzfMatchLength(ref, ip, maxlen);
 
           len -= 2; /* len is now #octets - 1 */
           ip++;
@@ -306,4 +409,3 @@ lzf_compress (const void *const in_data, size_t in_len,
 
   return op - (u8 *)out_data;
 }
-
