@@ -1,12 +1,8 @@
 #!/bin/sh
 set -eu
 
-case_dir=${1:?usage: run-native-case.sh /home/user/riscv-experiments/s2603-active}
+case_dir=${1:?usage: run-native-case.sh CASE_DIR}
 case_dir=$(cd "$case_dir" && pwd)
-case "$case_dir" in
-  /home/user/riscv-experiments/s2603-active) ;;
-  *) echo "native case must be /home/user/riscv-experiments/s2603-active: $case_dir" >&2; exit 2 ;;
-esac
 source_dir="$case_dir/source/rvspoc-S2603-redis"
 logs="$case_dir/logs"
 runtime="$case_dir/runtime"
