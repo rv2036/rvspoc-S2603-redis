@@ -1548,7 +1548,7 @@ int loadSingleAppendOnlyFile(char *filename) {
      * or old style RDB-preamble AOF). In that case we need to load the RDB file 
      * and later continue loading the AOF tail if it is an old style RDB-preamble AOF. */
     char sig[5]; /* "REDIS" */
-    if (fread(sig,1,5,fp) != 5 || memcmp(sig,"REDIS",5) != 0) {
+    if (fread(sig,1,5,fp) != 5 || S2603_MEMCMP(sig,"REDIS",5) != 0) {
         /* Not in RDB format, seek back at 0 offset. */
         if (fseek(fp,0,SEEK_SET) == -1) goto readerr;
     } else {
@@ -2164,12 +2164,11 @@ reHashEnd:
 /* Helper for rewriteStreamObject() that generates a bulk string into the
  * AOF representing the ID 'id'. */
 int rioWriteBulkStreamID(rio *r,streamID *id) {
-    int retval;
-
-    sds replyid = sdscatfmt(sdsempty(),"%U-%U",id->ms,id->seq);
-    retval = rioWriteBulkString(r,replyid,sdslen(replyid));
-    sdsfree(replyid);
-    return retval;
+    char replyid[44];
+    int len = ull2string(replyid, sizeof(replyid), id->ms);
+    replyid[len++] = '-';
+    len += ull2string(replyid + len, sizeof(replyid) - len, id->seq);
+    return rioWriteBulkString(r,replyid,len);
 }
 
 /* Helper for rewriteStreamObject(): emit the XCLAIM needed in order to

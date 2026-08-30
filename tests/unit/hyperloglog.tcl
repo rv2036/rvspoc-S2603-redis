@@ -39,6 +39,21 @@ start_server {tags {"hll"}} {
         set res
     } {5 10}
 
+    if {[info exists ::env(S2603_RVV_COVERAGE)] && $::env(S2603_RVV_COVERAGE) eq "1"} {
+        test {INFO s2603 records HLL dense merge counters} {
+            r del hll-a hll-b
+            r pfadd hll-a a b c d e f g h i j
+            r pfadd hll-b k l m n o p q r s t
+            r pfdebug todense hll-a
+            r pfdebug todense hll-b
+            r pfcount hll-a hll-b
+            r pfmerge hll-merge hll-a hll-b
+            set info [r info s2603]
+            assert {[regexp {s2603_hll_dense_merge_calls_total:([1-9][0-9]*)} $info]}
+            assert {[regexp {s2603_hll_dense_compress_calls_total:([1-9][0-9]*)} $info]}
+        } {} {needs:pfdebug}
+    }
+
     test {HyperLogLogs are promote from sparse to dense} {
         r del hll
         r config set hll-sparse-max-bytes 3000

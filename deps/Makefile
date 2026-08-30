@@ -102,7 +102,15 @@ tre: .make-prerequisites
 .PHONY: tre
 
 
-XXHASH_CFLAGS = -fPIC $(DEPS_CFLAGS)
+# XXHASH ships its own explicit RVV/NEON kernels selected at compile time.
+# Under -march=rv64gcv it compiles XXH3_accumulate_512_rvv, which reads vlenb
+# and executes vector instructions unconditionally (no runtime gate), so an
+# rv64gcv redis-server would SIGILL on no-V hardware whenever a XXH3 path
+# runs (t_string hash, t_stream AUTOID, chk). Force XXH_VECTOR=XXH_SCALAR for
+# V-enabled targets so the only vector code in the binary is S2603's own gated
+# helpers. Other architectures keep their default kernels.
+XXHASH_VECTOR_FLAG := $(shell sh -c '{ echo | $(CC) $(DEPS_CFLAGS) -dM -E -x c - 2>/dev/null | grep -q __riscv_vector; } && echo -DXXH_VECTOR=XXH_SCALAR')
+XXHASH_CFLAGS = -fPIC $(DEPS_CFLAGS) $(XXHASH_VECTOR_FLAG)
 xxhash: .make-prerequisites
 	@printf '%b %b\n' $(MAKECOLOR)MAKE$(ENDCOLOR) $(BINCOLOR)$@$(ENDCOLOR)
 	cd xxhash && $(MAKE) lib CFLAGS="$(XXHASH_CFLAGS)" LDFLAGS="$(DEPS_LDFLAGS)"

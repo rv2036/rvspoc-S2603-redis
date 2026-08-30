@@ -1,0 +1,41 @@
+services:
+  qemu-rvv:
+    build:
+      context: .
+    image: s2603-redis-qemu:local
+    platform: linux/amd64
+    working_dir: /work
+    init: true
+    tty: true
+    stdin_open: true
+    volumes:
+      - ../../..:/source:ro
+      - ../../../../../results:/results
+      - s2603-qemu-cache:/cache
+    tmpfs:
+      - /work:exec
+    environment:
+      QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
+      QEMU_CPU: ${QEMU_CPU:-rv64,v=true,vlen=128,vext_spec=v1.0}
+      S2603_TEST_UNIT: ${S2603_TEST_UNIT:-}
+      S2603_BUILD_JOBS: ${S2603_BUILD_JOBS:-}
+      S2603_MARCH: ${S2603_MARCH:-rv64gcv}
+      S2603_TEST_DRIVER: ${S2603_TEST_DRIVER:-runtest}
+      S2603_TEST_SCOPE: ${S2603_TEST_SCOPE:-targeted}
+      S2603_TEST_ARGS: ${S2603_TEST_ARGS:-}
+      S2603_ARTIFACT_DIR: ${S2603_ARTIFACT_DIR:-}
+      S2603_BUILD_SCOPE_FILE: ${S2603_BUILD_SCOPE_FILE:-}
+      S2603_WORK_ROOT: ${S2603_WORK_ROOT:-}
+      S2603_TEST_UNITS: ${S2603_TEST_UNITS:-protocol,bitops,hyperloglog}
+      S2603_SKIP_SCALAR: ${S2603_SKIP_SCALAR:-0}
+      S2603_SKIP_LZF: ${S2603_SKIP_LZF:-0}
+      S2603_FULL_DRIVERS: ${S2603_FULL_DRIVERS:-runtest,runtest-cluster,runtest-sentinel}
+      S2603_FULL_RVV_VLEN: ${S2603_FULL_RVV_VLEN:-128}
+      S2603_FULL_SCALAR_VLEN: ${S2603_FULL_SCALAR_VLEN:-128}
+      S2603_INCREMENTAL_BUILDS: ${S2603_INCREMENTAL_BUILDS:-1}
+      S2603_FORCE_REBUILD: ${S2603_FORCE_REBUILD:-0}
+      S2603_BUILD_CACHE_TAG: ${S2603_BUILD_CACHE_TAG:-}
+      S2603_BUILD_CACHE_LEGACY_TAGS: ${S2603_BUILD_CACHE_LEGACY_TAGS:-}
+      S2603_RVV_COVERAGE: ${S2603_RVV_COVERAGE:-0}
+volumes:
+  s2603-qemu-cache:

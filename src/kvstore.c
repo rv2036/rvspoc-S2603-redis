@@ -857,9 +857,11 @@ dictEntry *kvstoreDictFind(kvstore *kvs, int didx, void *key) {
  *          kvstoreDictSetAtLink(kvs, didx, kv, &bucket, 1); // Insert new entry
  */
 dictEntryLink kvstoreDictFindLink(kvstore *kvs, int didx, void *key, dictEntryLink *bucket) {
-    if (bucket) *bucket = NULL;    
     dict *d = kvstoreGetDict(kvs, didx);
-    if (!d) return NULL;
+    if (unlikely(!d)) {
+        if (bucket) *bucket = NULL;
+        return NULL;
+    }
     return dictFindLink(d, key, bucket);
 }
 
@@ -909,9 +911,9 @@ void kvstoreDictSetVal(kvstore *kvs, int didx, dictEntry *de, void *val) {
 
 dictEntryLink kvstoreDictTwoPhaseUnlinkFind(kvstore *kvs, int didx, const void *key, int *table_index) {
     dict *d = kvstoreGetDict(kvs, didx);
-    if (!d)
+    if (unlikely(!d))
         return NULL;
-    return dictTwoPhaseUnlinkFind(kvstoreGetDict(kvs, didx), key, table_index);
+    return dictTwoPhaseUnlinkFind(d, key, table_index);
 }
 
 void kvstoreDictTwoPhaseUnlinkFree(kvstore *kvs, int didx, dictEntryLink link, int table_index) {

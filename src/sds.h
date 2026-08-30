@@ -17,6 +17,12 @@
 #define SDS_MAX_PREALLOC (1024*1024)
 extern const char *SDS_NOINIT;
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SDS_LIKELY(x) __builtin_expect(!!(x), 1)
+#else
+#define SDS_LIKELY(x) (x)
+#endif
+
 #include <sys/types.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -96,7 +102,10 @@ static inline void sdsSetAuxBit(sds s, int bit, int value) {
 }
 
 static inline size_t sdslen(const sds s) {
-    switch (sdsType(s)) {
+    unsigned char type = s[-1] & SDS_TYPE_MASK;
+    if (SDS_LIKELY(type == SDS_TYPE_8))
+        return SDS_HDR(8,s)->len;
+    switch (type) {
         case SDS_TYPE_5: return SDS_TYPE_5_LEN(s);
         case SDS_TYPE_8:
             return SDS_HDR(8,s)->len;
@@ -111,7 +120,12 @@ static inline size_t sdslen(const sds s) {
 }
 
 static inline size_t sdsavail(const sds s) {
-    switch(sdsType(s)) {
+    unsigned char type = s[-1] & SDS_TYPE_MASK;
+    if (SDS_LIKELY(type == SDS_TYPE_8)) {
+        SDS_HDR_VAR(8,s);
+        return sh->alloc - sh->len;
+    }
+    switch(type) {
         case SDS_TYPE_5: {
             return 0;
         }
@@ -136,7 +150,12 @@ static inline size_t sdsavail(const sds s) {
 }
 
 static inline void sdssetlen(sds s, size_t newlen) {
-    switch(sdsType(s)) {
+    unsigned char type = s[-1] & SDS_TYPE_MASK;
+    if (SDS_LIKELY(type == SDS_TYPE_8)) {
+        SDS_HDR(8,s)->len = newlen;
+        return;
+    }
+    switch(type) {
         case SDS_TYPE_5:
             {
                 unsigned char *fp = ((unsigned char*)s)-1;
@@ -159,7 +178,12 @@ static inline void sdssetlen(sds s, size_t newlen) {
 }
 
 static inline void sdsinclen(sds s, size_t inc) {
-    switch(sdsType(s)) {
+    unsigned char type = s[-1] & SDS_TYPE_MASK;
+    if (SDS_LIKELY(type == SDS_TYPE_8)) {
+        SDS_HDR(8,s)->len += inc;
+        return;
+    }
+    switch(type) {
         case SDS_TYPE_5:
             {
                 unsigned char *fp = ((unsigned char*)s)-1;
@@ -190,7 +214,10 @@ static inline void sdsinclen(sds s, size_t inc) {
  * 4) The implicit null term.
  */
 static inline size_t sdsAllocSize(sds s) {
-    switch(sdsType(s)) {
+    unsigned char type = s[-1] & SDS_TYPE_MASK;
+    if (SDS_LIKELY(type == SDS_TYPE_8))
+        return sizeof(struct sdshdr8) + SDS_HDR(8,s)->alloc + 1;
+    switch(type) {
         case SDS_TYPE_5:
             return sizeof(struct sdshdr5) + SDS_TYPE_5_LEN(s) + 1;
         case SDS_TYPE_8:
@@ -207,7 +234,10 @@ static inline size_t sdsAllocSize(sds s) {
 
 /* sdsalloc() = sdsavail() + sdslen() */
 static inline size_t sdsalloc(const sds s) {
-    switch(sdsType(s)) {
+    unsigned char type = s[-1] & SDS_TYPE_MASK;
+    if (SDS_LIKELY(type == SDS_TYPE_8))
+        return SDS_HDR(8,s)->alloc;
+    switch(type) {
         case SDS_TYPE_5:
             return SDS_TYPE_5_LEN(s);
         case SDS_TYPE_8:
@@ -223,7 +253,12 @@ static inline size_t sdsalloc(const sds s) {
 }
 
 static inline void sdssetalloc(sds s, size_t newlen) {
-    switch(sdsType(s)) {
+    unsigned char type = s[-1] & SDS_TYPE_MASK;
+    if (SDS_LIKELY(type == SDS_TYPE_8)) {
+        SDS_HDR(8,s)->alloc = newlen;
+        return;
+    }
+    switch(type) {
         case SDS_TYPE_5:
             /* Nothing to do, this type has no total allocation info. */
             break;

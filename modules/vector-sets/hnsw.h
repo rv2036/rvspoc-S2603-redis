@@ -45,6 +45,7 @@ typedef struct {
 /* Node structure for HNSW graph */
 typedef struct hnswNode {
     uint32_t level;         /* Node's maximum level */
+    float q8_scale;         /* Cached quants_range / 127 for Q8 distance. */
     uint64_t id;            /* Unique identifier, may be useful in order to
                              * have a bitmap of visited notes to use as
                              * alternative to epoch / visited_epoch.
@@ -110,6 +111,9 @@ typedef struct HNSW {
                                  * incremented on deletions and entry point
                                  * updates. */
     uint32_t quant_type;        /* Quantization used. HNSW_QUANT_... */
+    uint8_t rvv_q8_enabled;     /* Immutable Q8 RVV dispatch gate. */
+    uint8_t rvv_float_enabled;  /* Immutable FP32 RVV dispatch gate. */
+    uint8_t rvv_bin_enabled;    /* Immutable binary RVV dispatch gate. */
     hnswCursor *cursors;
 } HNSW;
 

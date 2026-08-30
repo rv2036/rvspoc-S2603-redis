@@ -45,6 +45,10 @@ uint64_t *kvobjMetaRef(kvobj *kv, int metaId) {
 
 /* ===================== Creation and parsing of objects ==================== */
 
+#if defined(__GNUC__) || defined(__clang__)
+static inline kvobj *s2603KvobjPoolPop(size_t need, size_t *bufsize);
+#endif
+
 /* Creates kvobj (with embedded key and optional metadata) 
  * 
  * keyMetaBits - bitmask of active metadata classes to allocate space for (bit 0 is
@@ -104,8 +108,27 @@ kvobj *kvobjCreate(int type, const sds key, void *ptr, uint32_t keyMetaBits) {
     return kv;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+static __thread robj *s2603_obj_pool;
+static __thread unsigned int s2603_obj_pool_count;
+static inline robj *s2603ObjPoolPop(void) {
+    robj *o = s2603_obj_pool;
+    if (o) { s2603_obj_pool = o->ptr; s2603_obj_pool_count--; }
+    return o;
+}
+static inline int s2603ObjPoolPush(robj *o) {
+    if (s2603_obj_pool_count >= 128) return 0;
+    o->ptr = s2603_obj_pool; s2603_obj_pool = o; s2603_obj_pool_count++;
+    return 1;
+}
+#endif
+
 robj *createObject(int type, void *ptr) {
-    robj *o = zmalloc(sizeof(*o));
+    robj *o = NULL;
+#if defined(__GNUC__) || defined(__clang__)
+    o = s2603ObjPoolPop();
+#endif
+    if (!o) o = zmalloc(sizeof(*o));
     o->type = type;
     o->encoding = OBJ_ENCODING_RAW;
     o->ptr = ptr;
@@ -115,6 +138,75 @@ robj *createObject(int type, void *ptr) {
     o->metabits = 0;
     return o;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+#define S2603_EMBSTR_POOL_MAX 64
+static __thread robj *s2603_embstr_pool;
+static __thread unsigned int s2603_embstr_pool_count;
+static __thread kvobj *s2603_kvobj_pool;
+static __thread unsigned int s2603_kvobj_pool_count;
+
+static inline robj *s2603EmbstrPoolPop(size_t need, size_t *bufsize) {
+    robj *prev = NULL, *o = s2603_embstr_pool;
+    /* ponytail: bounded linear scan; LIFO keeps the common size class first. */
+    while (o) {
+        robj *next = (robj *)o->ptr;
+        size_t size = o->lru;
+        if (size >= need) {
+            if (prev) prev->ptr = next;
+            else s2603_embstr_pool = next;
+            s2603_embstr_pool_count--;
+            o->ptr = (char *)(o + 1);
+            *bufsize = size;
+            return o;
+        }
+        prev = o;
+        o = next;
+    }
+    return NULL;
+}
+
+static inline int s2603EmbstrPoolPush(robj *o) {
+    if (s2603_embstr_pool_count >= S2603_EMBSTR_POOL_MAX)
+        return 0;
+    o->lru = sizeof(robj) + sdsAllocSize(o->ptr);
+    o->ptr = s2603_embstr_pool;
+    s2603_embstr_pool = o;
+    s2603_embstr_pool_count++;
+    return 1;
+}
+
+static inline kvobj *s2603KvobjPoolPop(size_t need, size_t *bufsize) {
+    kvobj *prev = NULL, *o = s2603_kvobj_pool;
+    while (o) {
+        kvobj *next = (kvobj *)o->ptr;
+        size_t size = o->lru;
+        if (size >= need) {
+            if (prev) prev->ptr = next;
+            else s2603_kvobj_pool = next;
+            s2603_kvobj_pool_count--;
+            o->ptr = NULL;
+            *bufsize = size;
+            return o;
+        }
+        prev = o;
+        o = next;
+    }
+    return NULL;
+}
+
+static inline int s2603KvobjPoolPush(kvobj *o) {
+    if (s2603_kvobj_pool_count >= S2603_EMBSTR_POOL_MAX) return 0;
+    size_t size = zmalloc_usable_size(o);
+    if (size > 128) return 0;
+    o->lru = size;
+    o->ptr = s2603_kvobj_pool;
+    s2603_kvobj_pool = o;
+    s2603_kvobj_pool_count++;
+    return 1;
+}
+
+#endif
 
 void initObjectLRUOrLFU(robj *o) {
     if (o->refcount == OBJ_SHARED_REFCOUNT)
@@ -182,8 +274,16 @@ static kvobj *kvobjCreateEmbedString(const char *val_ptr, size_t val_len,
 
     /* Allocate object memory */
     size_t bufsize = 0;
-    char *alloc = zmalloc_usable(min_size, &bufsize);
-    o = (kvobj *) (alloc + sizeMetas);
+    char *alloc;
+#if defined(__GNUC__) || defined(__clang__)
+    o = !keyMetaBits ? s2603KvobjPoolPop(min_size, &bufsize) : NULL;
+    if (o) alloc = (char *)o;
+    else
+#endif
+    {
+        alloc = zmalloc_usable(min_size, &bufsize);
+        o = (kvobj *) (alloc + sizeMetas);
+    }
 
     o->type = OBJ_STRING;
     o->encoding = OBJ_ENCODING_EMBSTR;
@@ -221,10 +321,15 @@ static kvobj *kvobjCreateEmbedString(const char *val_ptr, size_t val_len,
 static inline robj *createEmbeddedStringObject(const char *val_ptr, size_t val_len) {
     /* Calculate size for embedded value (always SDS_TYPE_8) */
     size_t val_sds_size = sdsReqSize(val_len, SDS_TYPE_8);
+    size_t requested_size = sizeof(robj) + val_sds_size;
     
     /* Allocate object memory */
     size_t bufsize = 0;
-    robj *o = zmalloc_usable(sizeof(robj) + val_sds_size, &bufsize);
+    robj *o = NULL;
+#if defined(__GNUC__) || defined(__clang__)
+    o = s2603EmbstrPoolPop(requested_size, &bufsize);
+#endif
+    if (!o) o = zmalloc_usable(requested_size, &bufsize);
     o->type = OBJ_STRING;
     o->encoding = OBJ_ENCODING_EMBSTR;
     o->refcount = 1;
@@ -654,8 +759,18 @@ void decrRefCount(robj *o) {
          * can compute the alloc size to hint jemalloc for a faster deallocation. */
         if (o->type == OBJ_STRING && o->encoding == OBJ_ENCODING_EMBSTR && !o->iskvobj) {
             serverAssert(sdsType(o->ptr) == SDS_TYPE_8); /* embstr always type_8 */
+#if defined(__GNUC__) || defined(__clang__)
+            if (s2603EmbstrPoolPush(o)) return;
+#endif
             zfree_with_size(o, sizeof(robj) + sdsAllocSize(o->ptr));
             return;
+        }
+
+        if (o->type == OBJ_STRING && o->encoding == OBJ_ENCODING_EMBSTR &&
+            o->iskvobj && o->metabits == 0) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (s2603KvobjPoolPush((kvobj *)o)) return;
+#endif
         }
 
         void *alloc = o;
@@ -684,6 +799,9 @@ void decrRefCount(robj *o) {
             default: serverPanic("Unknown object type"); break;
             }
         }
+#if defined(__GNUC__) || defined(__clang__)
+        if (!o->iskvobj && s2603ObjPoolPush(o)) return;
+#endif
         zfree(alloc);
     }
 }
@@ -1060,7 +1178,7 @@ int compareStringObjectsWithFlags(const robj *a, const robj *b, int flags) {
         int cmp;
 
         minlen = (alen < blen) ? alen : blen;
-        cmp = memcmp(astr,bstr,minlen);
+        cmp = S2603_MEMCMP(astr,bstr,minlen);
         if (cmp == 0) return alen-blen;
         return cmp;
     }

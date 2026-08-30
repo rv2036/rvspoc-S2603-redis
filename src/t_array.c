@@ -534,7 +534,7 @@ typedef struct {
 static void arScanIterInit(redisArray *ar, uint64_t start, uint64_t end,
                            arScanIter *it)
 {
-    memset(it, 0, sizeof(*it));
+    S2603_MEMSET(it, 0, sizeof(*it));
     it->ar = ar;
 
     if (ar == NULL || arCount(ar) == 0) {
@@ -934,7 +934,7 @@ static inline unsigned char arGrepLowerAscii(unsigned char c) {
 int arGrepBytesEqual(const char *a, size_t alen, const char *b, size_t blen,
                      int nocase) {
     if (alen != blen) return 0;
-    if (!nocase) return memcmp(a, b, alen) == 0;
+    if (!nocase) return S2603_MEMCMP(a, b, alen) == 0;
 
     for (size_t i = 0; i < alen; i++) {
         if (arGrepLowerAscii((unsigned char)a[i]) !=
@@ -1052,7 +1052,7 @@ int arGrepCompileRegexesOrReply(client *c, arGrepPlan *plan) {
  * freely. If the same global option appears multiple times, the last one
  * wins. */
 int arGrepParsePlanOrReply(client *c, arGrepPlan *plan, uint64_t *limit) {
-    memset(plan, 0, sizeof(*plan));
+    S2603_MEMSET(plan, 0, sizeof(*plan));
     plan->combine = ARGREP_COMBINE_OR;
     *limit = UINT64_MAX;
 
@@ -1298,7 +1298,7 @@ static inline void arOpAccumulate(arOpAcc *acc, void *v) {
         char vbuf[AR_INLINE_BUFSIZE];
         const char *data = arDecode(v, vbuf, sizeof(vbuf), &vlen);
         if (vlen == sdslen(acc->match_val) &&
-            memcmp(data, acc->match_val, vlen) == 0) {
+            S2603_MEMCMP(data, acc->match_val, vlen) == 0) {
             acc->match_count++;
         }
         return;

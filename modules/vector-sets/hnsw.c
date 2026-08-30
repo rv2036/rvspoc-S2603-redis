@@ -47,6 +47,27 @@
 #include "hnsw.h"
 #include "mixer.h"
 
+#if defined(S2603_RVV_DISPATCH)
+/* The hybrid build keeps hnsw.o on rv64gc.  These weak hooks are supplied by
+ * src/hnsw_rvv.o in the RVV build and are absent from standalone module builds. */
+extern int hnswRvvFloatEnabled(uint32_t dim) __attribute__((weak));
+extern int hnswRvvQ8Enabled(uint32_t dim) __attribute__((weak));
+extern float hnswRvvFloatDistance(const float *x, const float *y,
+        uint32_t dim) __attribute__((weak));
+extern float hnswRvvQ8Distance(const int8_t *x, const int8_t *y,
+        uint32_t dim, float range_a, float range_b) __attribute__((weak));
+extern float hnswRvvQ8DistanceScaled(const int8_t *x, const int8_t *y,
+        uint32_t dim, float scale_a, float scale_b) __attribute__((weak));
+extern int hnswRvvBinEnabled(uint32_t dim) __attribute__((weak));
+extern float hnswRvvBinDistance(const uint64_t *x, const uint64_t *y,
+        uint32_t dim) __attribute__((weak));
+extern int hnswRvvNormalizeEnabled(uint32_t dim) __attribute__((weak));
+extern float hnswRvvNormalize(float *x, uint32_t dim) __attribute__((weak));
+extern int hnswRvvNormalizeExactEnabled(uint32_t dim) __attribute__((weak));
+extern void hnswRvvNormalizeExact(float *x, uint32_t dim,
+        float l2) __attribute__((weak));
+#endif
+
 /* Check if we can compile SIMD code with function attributes.
  * This defines HAVE_AVX2, HAVE_AVX512, and HAVE_POPCNT when the compiler
  * supports the target() attribute for runtime CPU feature dispatch. */
@@ -111,6 +132,13 @@
 #define likely(x) __builtin_expect(!!(x), 1)
 #else
 #define likely(x) (x)
+#endif
+#endif
+#ifndef unlikely
+#if __GNUC__ >= 3
+#define unlikely(x) __builtin_expect(!!(x), 0)
+#else
+#define unlikely(x) (x)
 #endif
 #endif
 
@@ -179,15 +207,10 @@ typedef struct {
 /* Create a new priority queue with given capacity. Adding to the
  * pqueue only retains 'capacity' elements with the shortest distance. */
 pqueue *pq_new(uint32_t capacity) {
-    pqueue *pq = hmalloc(sizeof(*pq));
+    pqueue *pq = hmalloc(sizeof(*pq) + sizeof(pqitem) * capacity);
     if (!pq) return NULL;
 
-    pq->items = hmalloc(sizeof(pqitem) * capacity);
-    if (!pq->items) {
-        hfree(pq);
-        return NULL;
-    }
-
+    pq->items = (pqitem *)(pq + 1);
     pq->count = 0;
     pq->cap = capacity;
     return pq;
@@ -196,12 +219,11 @@ pqueue *pq_new(uint32_t capacity) {
 /* Free a priority queue. */
 void pq_free(pqueue *pq) {
     if (!pq) return;
-    hfree(pq->items);
     hfree(pq);
 }
 
 /* Insert maintaining distance order (higher distances first). */
-void pq_push(pqueue *pq, hnswNode *node, float distance) {
+static inline void pq_push(pqueue *pq, hnswNode *node, float distance) {
     if (pq->count < pq->cap) {
         /* Queue not full: shift right from high distances to make room. */
         uint32_t i = pq->count;
@@ -230,8 +252,8 @@ void pq_push(pqueue *pq, hnswNode *node, float distance) {
 /* Remove and return the top (closest) element, which is at count-1
  * since we store elements with higher distances first.
  * Runs in constant time. */
-hnswNode *pq_pop(pqueue *pq, float *distance) {
-    if (pq->count == 0) return NULL;
+static inline hnswNode *pq_pop(pqueue *pq, float *distance) {
+    if (unlikely(pq->count == 0)) return NULL;
     pq->count--;
     *distance = pq->items[pq->count].distance;
     return pq->items[pq->count].node;
@@ -240,8 +262,8 @@ hnswNode *pq_pop(pqueue *pq, float *distance) {
 /* Get distance of the furthest element.
  * An empty priority queue has infinite distance as its furthest element,
  * note that this behavior is needed by the algorithms below. */
-float pq_max_distance(pqueue *pq) {
-    if (pq->count == 0) return INFINITY;
+static inline float pq_max_distance(pqueue *pq) {
+    if (unlikely(pq->count == 0)) return INFINITY;
     return pq->items[0].distance;
 }
 
@@ -367,6 +389,12 @@ float vectors_distance_float_avx2(const float *x, const float *y, uint32_t dim) 
  * Dot product: our vectors are already normalized.
  * Version for not quantized vectors of floats. */
 float vectors_distance_float(const float *x, const float *y, uint32_t dim) {
+#if defined(S2603_RVV_DISPATCH)
+    if (hnswRvvFloatEnabled && hnswRvvFloatDistance &&
+            hnswRvvFloatEnabled(dim))
+        return hnswRvvFloatDistance(x, y, dim);
+#endif
+
 #if defined(HAVE_AVX512)
     if (dim >= 16 && VSET_USE_AVX512) {
         return vectors_distance_float_avx512(x, y, dim);
@@ -425,14 +453,8 @@ float vectors_distance_float(const float *x, const float *y, uint32_t dim) {
 #if defined(HAVE_AVX512)
 /* AVX512 optimized dot product for Q8 vectors */
 ATTRIBUTE_TARGET_AVX512
-float vectors_distance_q8_avx512(const int8_t *x, const int8_t *y, uint32_t dim,
-                                  float range_a, float range_b) {
-    // Handle zero vectors special case.
-    if (range_a == 0 || range_b == 0) {
-        return 1.0f;
-    }
-
-    const float scale_product = (range_a/127) * (range_b/127);
+static float vectors_distance_q8_avx512_scaled(const int8_t *x,
+        const int8_t *y, uint32_t dim, float scale_product) {
     __m512i sum = _mm512_setzero_si512();
     uint32_t i;
 
@@ -485,19 +507,21 @@ float vectors_distance_q8_avx512(const int8_t *x, const int8_t *y, uint32_t dim,
     else if (distance > 2) distance = 2;
     return distance;
 }
+
+ATTRIBUTE_TARGET_AVX512
+float vectors_distance_q8_avx512(const int8_t *x, const int8_t *y, uint32_t dim,
+                                   float range_a, float range_b) {
+    if (range_a == 0 || range_b == 0) return 1.0f;
+    return vectors_distance_q8_avx512_scaled(x, y, dim,
+            (range_a / 127.0f) * (range_b / 127.0f));
+}
 #endif /* HAVE_AVX512 */
 
 #if defined(HAVE_AVX2)
 /* AVX2 optimized dot product for Q8 vectors */
 ATTRIBUTE_TARGET_AVX2
-float vectors_distance_q8_avx2(const int8_t *x, const int8_t *y, uint32_t dim,
-                                float range_a, float range_b) {
-    // Handle zero vectors special case.
-    if (range_a == 0 || range_b == 0) {
-        return 1.0f;
-    }
-
-    const float scale_product = (range_a/127) * (range_b/127);
+static float vectors_distance_q8_avx2_scaled(const int8_t *x,
+        const int8_t *y, uint32_t dim, float scale_product) {
     __m256i sum = _mm256_setzero_si256();
     uint32_t i;
 
@@ -553,39 +577,23 @@ float vectors_distance_q8_avx2(const int8_t *x, const int8_t *y, uint32_t dim,
     else if (distance > 2) distance = 2;
     return distance;
 }
+
+ATTRIBUTE_TARGET_AVX2
+float vectors_distance_q8_avx2(const int8_t *x, const int8_t *y, uint32_t dim,
+                                 float range_a, float range_b) {
+    if (range_a == 0 || range_b == 0) return 1.0f;
+    return vectors_distance_q8_avx2_scaled(x, y, dim,
+            (range_a / 127.0f) * (range_b / 127.0f));
+}
 #endif /* HAVE_AVX2 */
 
-/* Q8 dot product: automatically selects best available implementation */
-float vectors_distance_q8(const int8_t *x, const int8_t *y, uint32_t dim,
-                        float range_a, float range_b) {
-#if defined(HAVE_AVX512)
-    if (dim >= 64 && VSET_USE_AVX512) {
-        return vectors_distance_q8_avx512(x, y, dim, range_a, range_b);
-    }
-#endif
-
-#if defined(HAVE_AVX2)
-    if (dim >= 32 && VSET_USE_AVX2) {
-        return vectors_distance_q8_avx2(x, y, dim, range_a, range_b);
-    }
-#endif
-
-    /* Fallback to scalar implementation */
-    // Handle zero vectors special case.
-    if (range_a == 0 || range_b == 0) {
-        /* Zero vector distance from anything is 1.0
-         * (since 1.0 - dot_product where dot_product = 0). */
-        return 1.0f;
-    }
-
-    /* Each vector is quantized from [-max_abs, +max_abs] to [-127, 127]
-     * where range = 2*max_abs. */
-    const float scale_product = (range_a/127) * (range_b/127);
-
+static float vectors_distance_q8_scalar_scaled(const int8_t *x,
+        const int8_t *y, uint32_t dim, float scale_a, float scale_b) {
+    const float scale_product = scale_a * scale_b;
     int32_t dot0 = 0, dot1 = 0;
     uint32_t i;
 
-    // Process 8 elements at a time for better pipeline utilization.
+    /* Process 8 elements at a time for better pipeline utilization. */
     for (i = 0; i + 7 < dim; i += 8) {
         dot0 += ((int32_t)x[i]) * ((int32_t)y[i]) +
                 ((int32_t)x[i+1]) * ((int32_t)y[i+1]) +
@@ -598,17 +606,54 @@ float vectors_distance_q8(const int8_t *x, const int8_t *y, uint32_t dim,
                 ((int32_t)x[i+7]) * ((int32_t)y[i+7]);
     }
 
-    // Handle remaining elements.
     for (; i < dim; i++) dot0 += ((int32_t)x[i]) * ((int32_t)y[i]);
 
-    // Convert to original range.
-    float dotf = (dot0 + dot1) * scale_product;
-    float distance = 1.0f - dotf;
-
-    // Clamp distance to [0, 2].
+    float distance = 1.0f - (dot0 + dot1) * scale_product;
     if (distance < 0) distance = 0;
     else if (distance > 2) distance = 2;
     return distance;
+}
+
+/* Q8 dot product with precomputed per-vector scales. */
+static float vectors_distance_q8_scaled(const int8_t *x, const int8_t *y,
+        uint32_t dim, float scale_a, float scale_b, int rvv_enabled) {
+    /* A negative gate asks for the standalone runtime probe; HNSW passes its
+     * immutable per-index gate on the hot path. */
+    if (unlikely(scale_a == 0 || scale_b == 0)) return 1.0f;
+
+#if defined(S2603_RVV_DISPATCH)
+    if (rvv_enabled > 0)
+        return hnswRvvQ8DistanceScaled(x, y, dim, scale_a, scale_b);
+    if (rvv_enabled < 0 && hnswRvvQ8Enabled &&
+            hnswRvvQ8DistanceScaled && hnswRvvQ8Enabled(dim))
+        return hnswRvvQ8DistanceScaled(x, y, dim, scale_a, scale_b);
+#else
+    (void)rvv_enabled;
+#endif
+
+#if defined(HAVE_AVX512)
+    if (dim >= 64 && VSET_USE_AVX512) {
+        return vectors_distance_q8_avx512_scaled(x, y, dim,
+                scale_a * scale_b);
+    }
+#endif
+
+#if defined(HAVE_AVX2)
+    if (dim >= 32 && VSET_USE_AVX2) {
+        return vectors_distance_q8_avx2_scaled(x, y, dim,
+                scale_a * scale_b);
+    }
+#endif
+
+    return vectors_distance_q8_scalar_scaled(x, y, dim, scale_a, scale_b);
+}
+
+/* Q8 dot product: automatically selects the best available implementation. */
+float vectors_distance_q8(const int8_t *x, const int8_t *y, uint32_t dim,
+                        float range_a, float range_b) {
+    if (range_a == 0 || range_b == 0) return 1.0f;
+    return vectors_distance_q8_scaled(x, y, dim,
+            range_a / 127.0f, range_b / 127.0f, -1);
 }
 
 #if defined(HAVE_AVX512) && defined(HAVE_POPCNT)
@@ -689,9 +734,21 @@ static float vectors_distance_bin_avx2(const uint64_t *x, const uint64_t *y, uin
 }
 #endif
 
-/* Binary vectors distance with SIMD dispatch. */
+/* Binary vectors distance with SIMD dispatch. HNSW passes its immutable
+ * per-index gate so the hot loop does not probe RVV on every distance. */
 ATTRIBUTE_TARGET_POPCNT
-float vectors_distance_bin(const uint64_t *x, const uint64_t *y, uint32_t dim) {
+static float vectors_distance_bin_scaled(const uint64_t *x, const uint64_t *y,
+        uint32_t dim, int rvv_enabled) {
+#if defined(S2603_RVV_DISPATCH)
+    if (rvv_enabled > 0 && hnswRvvBinDistance)
+        return hnswRvvBinDistance(x, y, dim);
+    if (rvv_enabled < 0 && hnswRvvBinEnabled && hnswRvvBinDistance &&
+            hnswRvvBinEnabled(dim))
+        return hnswRvvBinDistance(x, y, dim);
+#else
+    (void)rvv_enabled;
+#endif
+
 #if defined(HAVE_AVX512) && defined(HAVE_POPCNT)
     /* AVX-512 with VPOPCNTDQ */
     if (dim >= 512 && VSET_USE_AVX512_VPOPCNT) {
@@ -710,16 +767,31 @@ float vectors_distance_bin(const uint64_t *x, const uint64_t *y, uint32_t dim) {
     return hnsw_vectors_distance_bin(x, y, dim);
 }
 
+ATTRIBUTE_TARGET_POPCNT
+float vectors_distance_bin(const uint64_t *x, const uint64_t *y, uint32_t dim) {
+    return vectors_distance_bin_scaled(x, y, dim, -1);
+}
+
 /* Dot product between nodes. Will call the right version depending on the
  * quantization used. */
 float hnsw_distance(HNSW *index, hnswNode *a, hnswNode *b) {
     switch(index->quant_type) {
     case HNSW_QUANT_NONE:
+#if defined(S2603_RVV_DISPATCH)
+        if (likely(index->rvv_float_enabled))
+            return hnswRvvFloatDistance(a->vector, b->vector,
+                    index->vector_dim);
+#endif
         return vectors_distance_float(a->vector,b->vector,index->vector_dim);
     case HNSW_QUANT_Q8:
+        if (likely(a->q8_scale != 0 && b->q8_scale != 0))
+            return vectors_distance_q8_scaled(a->vector, b->vector,
+                    index->vector_dim, a->q8_scale, b->q8_scale,
+                    index->rvv_q8_enabled);
         return vectors_distance_q8(a->vector,b->vector,index->vector_dim,a->quants_range,b->quants_range);
     case HNSW_QUANT_BIN:
-        return vectors_distance_bin(a->vector,b->vector,index->vector_dim);
+        return vectors_distance_bin_scaled(a->vector, b->vector,
+                index->vector_dim, index->rvv_bin_enabled);
     default:
         assert(1 != 1);
         return 0;
@@ -772,7 +844,7 @@ void quantize_to_bin(float *src, uint64_t *dst, uint32_t dim) {
  *
  * Store the L2 value on 'l2ptr' if not NULL. This way the process
  * can be reversed even if some precision will be lost. */
-void hnsw_normalize_vector(float *x, float *l2ptr, uint32_t dim) {
+static float hnsw_l2_scalar(const float *x, uint32_t dim) {
     float l2 = 0;
     uint32_t i;
     for (i = 0; i + 3 < dim; i += 4) {
@@ -782,11 +854,66 @@ void hnsw_normalize_vector(float *x, float *l2ptr, uint32_t dim) {
               x[i+3]*x[i+3];
     }
     for (; i < dim; i++) l2 += x[i]*x[i];
+    return sqrtf(l2);
+}
+
+static void hnsw_normalize_vector_scalar(float *x, float *l2ptr,
+        uint32_t dim) {
+    float l2 = hnsw_l2_scalar(x, dim);
+    uint32_t i;
     if (l2 == 0) return; // All zero vector, can't normalize.
 
-    l2 = sqrtf(l2);
     if (l2ptr) *l2ptr = l2;
     for (i = 0; i < dim; i++) x[i] /= l2;
+}
+
+static void hnsw_prepare_bin_vector(float *x, float *l2ptr, uint32_t dim) {
+    float l2 = hnsw_l2_scalar(x, dim);
+    if (!isfinite(l2)) {
+        hnsw_normalize_vector_scalar(x, l2ptr, dim);
+        return;
+    }
+    if (l2 != 0 && l2ptr) *l2ptr = l2;
+}
+
+static void hnsw_prepare_bin_query(float *x, uint32_t dim) {
+    for (uint32_t i = 0; i < dim; i++) {
+        if (!isfinite(x[i])) {
+            hnsw_normalize_vector_scalar(x, NULL, dim);
+            return;
+        }
+    }
+}
+
+/* Keep the scalar L2 reduction used by quantization, but vectorize only the
+ * exact per-element division.  This preserves the quantized bytes while
+ * avoiding one scalar divide per component on RVV hardware. */
+static void hnsw_normalize_vector_quantized(float *x, float *l2ptr,
+        uint32_t dim) {
+    float l2 = hnsw_l2_scalar(x, dim);
+    if (l2 == 0) return;
+    if (l2ptr) *l2ptr = l2;
+#if defined(S2603_RVV_DISPATCH)
+    if (hnswRvvNormalizeExactEnabled && hnswRvvNormalizeExact &&
+            hnswRvvNormalizeExactEnabled(dim)) {
+        hnswRvvNormalizeExact(x, dim, l2);
+        return;
+    }
+#endif
+    for (uint32_t i = 0; i < dim; i++) x[i] /= l2;
+}
+
+void hnsw_normalize_vector(float *x, float *l2ptr, uint32_t dim) {
+#if defined(S2603_RVV_DISPATCH)
+    if (hnswRvvNormalizeEnabled && hnswRvvNormalize &&
+            hnswRvvNormalizeEnabled(dim)) {
+        float l2 = hnswRvvNormalize(x, dim);
+        if (l2 == 0) return;
+        if (l2ptr) *l2ptr = l2;
+        return;
+    }
+#endif
+    hnsw_normalize_vector_scalar(x, l2ptr, dim);
 }
 
 /* Helper function to generate random level. */
@@ -813,6 +940,17 @@ HNSW *hnsw_new(uint32_t vector_dim, uint32_t quant_type, uint32_t m) {
     index->enter_point = NULL;
     index->max_level = 0;
     index->vector_dim = vector_dim;
+    index->rvv_q8_enabled = 0;
+    index->rvv_float_enabled = 0;
+    index->rvv_bin_enabled = 0;
+#if defined(S2603_RVV_DISPATCH)
+    if (hnswRvvQ8Enabled && hnswRvvQ8DistanceScaled)
+        index->rvv_q8_enabled = hnswRvvQ8Enabled(vector_dim) != 0;
+    if (hnswRvvFloatEnabled && hnswRvvFloatDistance)
+        index->rvv_float_enabled = hnswRvvFloatEnabled(vector_dim) != 0;
+    if (hnswRvvBinEnabled && hnswRvvBinDistance)
+        index->rvv_bin_enabled = hnswRvvBinEnabled(vector_dim) != 0;
+#endif
     index->node_count = 0;
     index->last_id = 0;
     index->head = NULL;
@@ -908,6 +1046,7 @@ hnswNode *hnsw_node_new(HNSW *index, uint64_t id, const float *vector, const int
 
     if (id == 0) id = ++index->last_id;
     node->level = level;
+    node->q8_scale = 0;
     node->id = id;
     node->next = NULL;
     node->vector = NULL;
@@ -926,8 +1065,19 @@ hnswNode *hnsw_node_new(HNSW *index, uint64_t id, const float *vector, const int
             return NULL;
         }
         memcpy(node->vector, vector, sizeof(float) * index->vector_dim);
-        if (normalize)
-            hnsw_normalize_vector(node->vector,&node->l2,index->vector_dim);
+        if (normalize) {
+            if (index->quant_type == HNSW_QUANT_BIN) {
+                /* Binary quantization uses only signs; retain the original
+                 * L2 for VGET without dividing every component. */
+                hnsw_prepare_bin_vector(node->vector, &node->l2,
+                                        index->vector_dim);
+            } else if (index->quant_type != HNSW_QUANT_NONE)
+                hnsw_normalize_vector_quantized(node->vector, &node->l2,
+                                             index->vector_dim);
+            else
+                hnsw_normalize_vector(node->vector, &node->l2,
+                                      index->vector_dim);
+        }
 
         /* Handle quantization. */
         if (index->quant_type != HNSW_QUANT_NONE) {
@@ -942,6 +1092,8 @@ hnswNode *hnsw_node_new(HNSW *index, uint64_t id, const float *vector, const int
             switch(index->quant_type) {
             case HNSW_QUANT_Q8:
                 quantize_to_q8(node->vector,quants,index->vector_dim,&node->quants_range);
+                if (node->quants_range != 0)
+                    node->q8_scale = node->quants_range / 127.0f;
                 break;
             case HNSW_QUANT_BIN:
                 quantize_to_bin(node->vector,quants,index->vector_dim);
@@ -961,6 +1113,8 @@ hnswNode *hnsw_node_new(HNSW *index, uint64_t id, const float *vector, const int
         uint32_t vector_bytes = hnsw_quants_bytes(index);
         node->vector = hmalloc(vector_bytes);
         node->quants_range = qrange;
+        if (index->quant_type == HNSW_QUANT_Q8 && qrange != 0)
+            node->q8_scale = qrange / 127.0f;
         if (node->vector == NULL) {
             hfree(node);
             return NULL;
@@ -1031,6 +1185,53 @@ void hnsw_add_node(HNSW *index, hnswNode *node) {
     index->node_count++;
 }
 
+static pqueue *search_layer_no_filter(
+                    HNSW *index, hnswNode *query, hnswNode *entry_point,
+                    uint32_t ef, uint32_t layer, uint32_t slot)
+{
+    const uint32_t epoch = ++index->current_epoch[slot];
+
+    pqitem candidate_items[HNSW_MAX_CANDIDATES];
+    pqueue candidate_queue = {.items = candidate_items, .count = 0,
+        .cap = HNSW_MAX_CANDIDATES};
+    pqueue *candidates = &candidate_queue;
+    pqueue *results = pq_new(ef);
+    if (!results) {
+        return NULL;
+    }
+
+    float dist = hnsw_distance(index, query, entry_point);
+    pq_push(candidates, entry_point, dist);
+    pq_push(results, entry_point, dist);
+    entry_point->visited_epoch[slot] = epoch;
+
+    while (candidates->count > 0) {
+        float cur_dist;
+        hnswNode *current = pq_pop(candidates, &cur_dist);
+        float furthest = results->count < ef ? INFINITY : pq_max_distance(results);
+        if (unlikely(results->count >= ef && cur_dist > furthest)) break;
+
+        hnswNodeLayer *current_layer = &current->layers[layer];
+        hnswNode **links = current_layer->links;
+        uint32_t num_links = current_layer->num_links;
+        for (uint32_t i = 0; i < num_links; i++) {
+            hnswNode *neighbor = links[i];
+            if (likely(neighbor->visited_epoch[slot] == epoch))
+                continue;
+
+            neighbor->visited_epoch[slot] = epoch;
+            float neighbor_dist = hnsw_distance(index, query, neighbor);
+            if (likely(results->count < ef || neighbor_dist < furthest)) {
+                pq_push(candidates, neighbor, neighbor_dist);
+                pq_push(results, neighbor, neighbor_dist);
+                if (results->count >= ef) furthest = pq_max_distance(results);
+            }
+        }
+    }
+
+    return results;
+}
+
 /* Search the specified layer starting from the specified entry point
  * to collect 'ef' nodes that are near to 'query'.
  *
@@ -1046,14 +1247,21 @@ pqueue *search_layer_with_filter(
                     int (*filter_callback)(void *value, void *privdata),
                     void *filter_privdata, uint32_t max_candidates)
 {
-    // Mark visited nodes with a never seen epoch.
-    index->current_epoch[slot]++;
+    if (unlikely(filter_callback == NULL))
+        return search_layer_no_filter(index, query, entry_point, ef, layer, slot);
 
-    pqueue *candidates = pq_new(HNSW_MAX_CANDIDATES);
+    // Mark visited nodes with a never seen epoch.
+    const uint32_t epoch = ++index->current_epoch[slot];
+
+    pqitem candidate_items[HNSW_MAX_CANDIDATES];
+    pqueue candidate_queue = {
+        .items = candidate_items,
+        .count = 0,
+        .cap = HNSW_MAX_CANDIDATES,
+    };
+    pqueue *candidates = &candidate_queue;
     pqueue *results = pq_new(ef);
-    if (!candidates || !results) {
-        if (candidates) pq_free(candidates);
-        if (results) pq_free(results);
+    if (!results) {
         return NULL;
     }
 
@@ -1064,64 +1272,51 @@ pqueue *search_layer_with_filter(
     // Add entry point.
     float dist = hnsw_distance(index, query, entry_point);
     pq_push(candidates, entry_point, dist);
-    if (filter_callback == NULL ||
-        filter_callback(entry_point->value, filter_privdata))
+    if (filter_callback(entry_point->value, filter_privdata))
     {
         pq_push(results, entry_point, dist);
     }
-    entry_point->visited_epoch[slot] = index->current_epoch[slot];
+    entry_point->visited_epoch[slot] = epoch;
 
     // Process candidates.
     while (candidates->count > 0) {
         // Max effort. If zero, we keep scanning.
-        if (filter_callback &&
-            max_candidates &&
-            evaluated_candidates >= max_candidates) break;
+        if (unlikely(max_candidates && evaluated_candidates >= max_candidates)) break;
 
         float cur_dist;
         hnswNode *current = pq_pop(candidates, &cur_dist);
         evaluated_candidates++;
 
         float furthest = pq_max_distance(results);
-        if (results->count >= ef && cur_dist > furthest) break;
+        if (unlikely(results->count >= ef && cur_dist > furthest)) break;
 
-        /* Check neighbors. */
-        for (uint32_t i = 0; i < current->layers[layer].num_links; i++) {
-            hnswNode *neighbor = current->layers[layer].links[i];
+        /* Check neighbors.  Keep the active layer metadata in locals so the
+         * hot loop only walks the link array and node fields. */
+        hnswNodeLayer *current_layer = &current->layers[layer];
+        hnswNode **links = current_layer->links;
+        uint32_t num_links = current_layer->num_links;
+        for (uint32_t i = 0; i < num_links; i++) {
+            hnswNode *neighbor = links[i];
 
-            if (neighbor->visited_epoch[slot] == index->current_epoch[slot])
+            if (likely(neighbor->visited_epoch[slot] == epoch))
                 continue; // Already visited during this scan.
 
-            neighbor->visited_epoch[slot] = index->current_epoch[slot];
+            neighbor->visited_epoch[slot] = epoch;
             float neighbor_dist = hnsw_distance(index, query, neighbor);
 
+            /* Keep exploring non-matching nodes, but only retain matching
+             * nodes in the result queue. */
             furthest = pq_max_distance(results);
-            if (filter_callback == NULL) {
-                /* Original HNSW logic when no filtering:
-                 * Add to results if better than current max or
-                 * results not full. */
-                if (neighbor_dist < furthest || results->count < ef) {
-                    pq_push(candidates, neighbor, neighbor_dist);
-                    pq_push(results, neighbor, neighbor_dist);
-                }
-            } else {
-                /* With filtering: we add candidates even if doesn't match
-                 * the filter, in order to continue to explore the graph. */
-                if (neighbor_dist < furthest || candidates->count < ef) {
-                    pq_push(candidates, neighbor, neighbor_dist);
-                }
-
-                /* Add results only if passes filter. */
-                if (filter_callback(neighbor->value, filter_privdata)) {
-                    if (neighbor_dist < furthest || results->count < ef) {
-                        pq_push(results, neighbor, neighbor_dist);
-                    }
-                }
+            if (neighbor_dist < furthest || candidates->count < ef) {
+                pq_push(candidates, neighbor, neighbor_dist);
+            }
+            if (filter_callback(neighbor->value, filter_privdata) &&
+                (neighbor_dist < furthest || results->count < ef)) {
+                pq_push(results, neighbor, neighbor_dist);
             }
         }
     }
 
-    pq_free(candidates);
     return results;
 }
 
@@ -1129,8 +1324,7 @@ pqueue *search_layer_with_filter(
 pqueue *search_layer(HNSW *index, hnswNode *query, hnswNode *entry_point,
                      uint32_t ef, uint32_t layer, uint32_t slot)
 {
-    return search_layer_with_filter(index, query, entry_point, ef, layer, slot,
-                                    NULL, NULL, 0);
+    return search_layer_no_filter(index, query, entry_point, ef, layer, slot);
 }
 
 /* This function is used in order to initialize a node allocated in the
@@ -1152,6 +1346,7 @@ pqueue *search_layer(HNSW *index, hnswNode *query, hnswNode *entry_point,
  */
 int hnsw_init_tmp_node(HNSW *index, hnswNode *node, int is_normalized, const float *vector) {
     node->vector = NULL;
+    node->q8_scale = 0;
 
     /* Work on a normalized query vector if the input vector is
      * not normalized. */
@@ -1159,7 +1354,16 @@ int hnsw_init_tmp_node(HNSW *index, hnswNode *node, int is_normalized, const flo
         node->vector = hmalloc(sizeof(float)*index->vector_dim);
         if (node->vector == NULL) return 0;
         memcpy(node->vector,vector,sizeof(float)*index->vector_dim);
-        hnsw_normalize_vector(node->vector,NULL,index->vector_dim);
+        if (index->quant_type == HNSW_QUANT_BIN)
+            hnsw_prepare_bin_query(node->vector, index->vector_dim);
+        else {
+            if (index->quant_type != HNSW_QUANT_NONE)
+                hnsw_normalize_vector_quantized(node->vector, NULL,
+                                             index->vector_dim);
+            else
+                hnsw_normalize_vector(node->vector, NULL,
+                                      index->vector_dim);
+        }
     } else {
         node->vector = (float*)vector;
     }
@@ -1175,6 +1379,8 @@ int hnsw_init_tmp_node(HNSW *index, hnswNode *node, int is_normalized, const flo
         switch(index->quant_type) {
         case HNSW_QUANT_Q8:
             quantize_to_q8(node->vector, quants, index->vector_dim, &node->quants_range);
+            if (node->quants_range != 0)
+                node->q8_scale = node->quants_range / 127.0f;
             break;
         case HNSW_QUANT_BIN:
             quantize_to_bin(node->vector, quants, index->vector_dim);
@@ -1236,9 +1442,11 @@ int hnsw_search_with_filter
     }
 
     /* Search bottom layer (the most densely populated) with ef = k */
-    pqueue *results = search_layer_with_filter(
-                        index, &query, curr_ep, k, 0, slot, filter_callback,
-                        filter_privdata, max_candidates);
+    pqueue *results = filter_callback ?
+        search_layer_with_filter(index, &query, curr_ep, k, 0, slot,
+                                 filter_callback, filter_privdata,
+                                 max_candidates) :
+        search_layer(index, &query, curr_ep, k, 0, slot);
     if (!results) {
         hnsw_free_tmp_node(&query, query_vector);
         return -1;
@@ -2689,6 +2897,8 @@ hnswNode *hnsw_insert_serialized(HNSW *index, void *vector, uint64_t *params, ui
     range_bits = l2_and_range >> 32;
     memcpy(&node->l2, &l2_bits, sizeof(float));
     memcpy(&node->quants_range, &range_bits, sizeof(float));
+    if (index->quant_type == HNSW_QUANT_Q8 && node->quants_range != 0)
+        node->q8_scale = node->quants_range / 127.0f;
 
     node->value = value;
     hnsw_add_node(index, node);

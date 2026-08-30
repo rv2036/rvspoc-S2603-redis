@@ -125,6 +125,9 @@ typedef struct dictType {
 
     /* Ensures that the entire hash table is rehashed at once if set. */
     unsigned int force_full_rehash:1;
+
+    /* Stored keys are kvobj allocations with an embedded SDS key. */
+    unsigned int stored_key_is_kvobj:1;
     
     /* Callback to extract key from stored-key object. When set, the dict can
      * store keys in one format (e.g., a structure) but look them up using a

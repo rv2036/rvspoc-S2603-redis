@@ -216,6 +216,58 @@ start_server {tags {"bitops"}} {
         r bitcount str 2 -3
     } {74}
 
+    test {BITCOUNT handles large aligned and unaligned ranges} {
+        set body [string repeat "\xff" 4096]
+        r set str "x${body}\x0f"
+        assert_equal [expr {4096 * 8 + 8}] [r bitcount str]
+        assert_equal [expr {4096 * 8}] [r bitcount str 1 -2]
+    }
+
+    test {BITCOUNT handles the RVV u16 reduction boundary} {
+        set body [string repeat "\xff" 8192]
+        r set str $body
+        assert_equal [expr {8192 * 8}] [r bitcount str]
+    }
+
+    test {BITPOS handles large full-byte runs} {
+        set zeroes [string repeat "\x00" 4096]
+        set ones [string repeat "\xff" 4096]
+        r set zeroes "${zeroes}\x01"
+        r set ones "${ones}\x7f"
+        assert_equal 32775 [r bitpos zeroes 1]
+        assert_equal 0 [r bitpos zeroes 0]
+        assert_equal 32768 [r bitpos ones 0]
+        assert_equal 0 [r bitpos ones 1]
+        r set all-ones $ones
+        assert_equal 32768 [r bitpos all-ones 0]
+        assert_equal -1 [r bitpos zeroes 1 0 4095]
+    }
+
+    test {BITOP vector-sized common prefixes preserve all operations} {
+        set first [string repeat "\xaa" 768]
+        set second [string repeat "\x0f" 512]
+        set third [string repeat "\xf0" 1024]
+        r set bitop-first $first
+        r set bitop-second $second
+        r set bitop-third $third
+
+        foreach op {and or xor diff diff1 andor one} {
+            r bitop $op bitop-result bitop-first bitop-second bitop-third
+            assert_equal [simulate_bit_op $op $first $second $third] [r get bitop-result]
+        }
+        r bitop not bitop-result bitop-first
+        assert_equal [simulate_bit_op not $first] [r get bitop-result]
+    }
+
+    if {[info exists ::env(S2603_RVV_COVERAGE)] && $::env(S2603_RVV_COVERAGE) eq "1"} {
+        test {INFO s2603 records bitops counters} {
+            set info [r info s2603]
+            assert {[regexp {s2603_bitcount_calls_total:([1-9][0-9]*)} $info]}
+            assert {[regexp {s2603_bitpos_calls_total:([1-9][0-9]*)} $info]}
+            assert {[regexp {s2603_bitop_basic_calls_total:([1-9][0-9]*)} $info]}
+        }
+    }
+
     test {BITOP NOT (empty string)} {
         r set s{t} ""
         r bitop not dest{t} s{t}

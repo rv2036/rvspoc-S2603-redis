@@ -83,9 +83,9 @@ robj *lookupKeyByPattern(redisDb *db, robj *pattern, robj *subst) {
     postfixlen = sdslen(spat)-(prefixlen+1)-(fieldlen ? fieldlen+2 : 0);
     keyobj = createStringObject(NULL,prefixlen+sublen+postfixlen);
     k = keyobj->ptr;
-    memcpy(k,spat,prefixlen);
-    memcpy(k+prefixlen,ssub,sublen);
-    memcpy(k+prefixlen+sublen,p+1,postfixlen);
+    S2603_MEMCPY(k,spat,prefixlen);
+    S2603_MEMCPY(k+prefixlen,ssub,sublen);
+    S2603_MEMCPY(k+prefixlen+sublen,p+1,postfixlen);
     decrRefCount(subst); /* Incremented by decodeObject() */
 
     /* Lookup substituted key */

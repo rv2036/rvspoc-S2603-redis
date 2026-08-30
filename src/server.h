@@ -67,6 +67,7 @@ typedef long long ustime_t; /* microsecond time type. */
 #include "connection.h" /* Connection abstraction */
 #include "eventnotifier.h" /* Event notification */
 #include "memory_prefetch.h"
+#include "rvv_mem.h"
 
 /* Forward declarations needed by redismodule.h and keymeta.h */
 struct redisObject;
@@ -198,7 +199,7 @@ struct hdr_histogram;
 
 /* Reply copy avoidance thresholds */
 #define COPY_AVOID_MIN_IO_THREADS 7          /* Minimum number of IO threads for copy avoidance */
-#define COPY_AVOID_MIN_STRING_SIZE 16384     /* Minimum bulk string size for copy avoidance (no IO threads) */
+#define COPY_AVOID_MIN_STRING_SIZE 4096      /* Minimum bulk string size for copy avoidance (no IO threads) */
 #define COPY_AVOID_MIN_STRING_SIZE_THREADED 65536  /* Minimum bulk string size for copy avoidance (with IO threads) */
 
 /* When configuring the server eventloop, we setup it so that the total number
@@ -3329,6 +3330,19 @@ void reqresReset(client *c, int free_buf);
 void reqresSaveClientReplyOffset(client *c);
 size_t reqresAppendRequest(client *c);
 size_t reqresAppendResponse(client *c);
+
+/* Keep request/response logging out of the serving path when it is not built. */
+#ifdef LOG_REQ_RES
+#define S2603_REQRES_RESET(c, free_buf) reqresReset((c), (free_buf))
+#define S2603_REQRES_SAVE(c) reqresSaveClientReplyOffset(c)
+#define S2603_REQRES_APPEND_REQUEST(c) reqresAppendRequest(c)
+#define S2603_REQRES_APPEND_RESPONSE(c) reqresAppendResponse(c)
+#else
+#define S2603_REQRES_RESET(c, free_buf) ((void)(c), (void)(free_buf))
+#define S2603_REQRES_SAVE(c) ((void)(c))
+#define S2603_REQRES_APPEND_REQUEST(c) ((void)(c))
+#define S2603_REQRES_APPEND_RESPONSE(c) ((void)(c))
+#endif
 
 #ifdef __GNUC__
 void addReplyErrorFormatEx(client *c, int flags, const char *fmt, ...)
