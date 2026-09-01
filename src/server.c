@@ -13,6 +13,7 @@
  */
 
 #include "server.h"
+#include "rvv_optim.h"
 #include "monotonic.h"
 #include "cluster.h"
 #include "cluster_slot_stats.h"
@@ -106,9 +107,18 @@ const char *replstateToString(int replstate);
  *   This preserves simplicity on the check and accounts for the majority of the use cases.
  * - Its full name matches the provided command argument. */
 static inline int isCommandReusable(struct redisCommand *cmd, robj *commandArg) {
-    return cmd != NULL &&
-           cmd->subcommands_dict == NULL &&
-           strcasecmp(cmd->fullname, commandArg->ptr) == 0;
+    if (likely(cmd != NULL)) {
+        /* The RESP parser canonicalizes the dominant GET and SET command
+         * objects. Match those by identity and command procedure instead of
+         * rescanning the same three bytes for every request. */
+        if (commandArg == shared.get)
+            return cmd->proc == getCommand;
+        if (commandArg == shared.set)
+            return cmd->proc == setCommand;
+        return cmd->subcommands_dict == NULL &&
+               strcasecmp(cmd->fullname, commandArg->ptr) == 0;
+    }
+    return 0;
 }
 
 /* This macro tells if we are in the context of loading an AOF. */
@@ -336,7 +346,7 @@ int dictSdsCompareKV(dictCmpCache *cache, const void *sdsKey1, const void *sdsKe
     size_t l1 = cache->data[0].sz;
     size_t l2 = sdslen((sds)sdsKey2);
     if (l1 != l2) return 0;
-    return memcmp(sdsKey1, sdsKey2, l1) == 0;
+    return redisRvvMemcmp(sdsKey1, sdsKey2, l1) == 0;
 }
 
 static void dictDestructorKV(dict *d, void *key) {
@@ -371,7 +381,7 @@ int dictSdsKeyCompare(dictCmpCache *cache, const void *key1,
     l1 = sdslen((sds)key1);
     l2 = sdslen((sds)key2);
     if (l1 != l2) return 0;
-    return memcmp(key1, key2, l1) == 0;
+    return redisRvvMemcmp(key1, key2, l1) == 0;
 }
 
 /* A case insensitive version used for the command lookup table and other
@@ -464,7 +474,7 @@ int dictCStrKeyCompare(dictCmpCache *cache, const void *key1, const void *key2) 
     l1 = strlen((char*)key1);
     l2 = strlen((char*)key2);
     if (l1 != l2) return 0;
-    return memcmp(key1, key2, l1) == 0;
+    return redisRvvMemcmp(key1, key2, l1) == 0;
 }
 
 /* Dict case insensitive compare function for null terminated string */
@@ -540,8 +550,8 @@ static int kvstoreCanFreeDict(kvstore *kvs, int didx) {
 
 static void kvstoreOnEmpty(kvstore *kvs) {
     kvstoreMetadata *meta = kvstoreGetMetadata(kvs);
-    memset(&meta->keysizes_hist, 0, sizeof(meta->keysizes_hist));
-    memset(&meta->allocsizes_hist, 0, sizeof(meta->allocsizes_hist));
+    redisRvvMemset(&meta->keysizes_hist, 0, sizeof(meta->keysizes_hist));
+    redisRvvMemset(&meta->allocsizes_hist, 0, sizeof(meta->allocsizes_hist));
 }
 
 static void kvstoreOnDictEmpty(kvstore *kvs, int didx) {
@@ -1007,7 +1017,7 @@ int clientsCronResizeOutputBuffer(client *c, mstime_t now_ms) {
     if (new_buffer_size) {
         oldbuf = c->buf;
         c->buf = zmalloc_usable(new_buffer_size, &c->buf_usable_size);
-        memcpy(c->buf,oldbuf,c->bufpos);
+        redisRvvMemcpy(c->buf,oldbuf,c->bufpos);
         zfree(oldbuf);
     }
     return 0;
@@ -2286,7 +2296,8 @@ void createSharedObjects(void) {
     shared.pexpireat = createStringObject("PEXPIREAT",9);
     shared.pexpire = createStringObject("PEXPIRE",7);
     shared.persist = createStringObject("PERSIST",7);
-    shared.set = createStringObject("SET",3);
+    shared.get = makeObjectShared(createStringObject("GET",3));
+    shared.set = makeObjectShared(createStringObject("SET",3));
     shared.eval = createStringObject("EVAL",4);
     shared.hpexpireat = createStringObject("HPEXPIREAT",10);
     shared.hpersist = createStringObject("HPERSIST",8);
@@ -2386,7 +2397,7 @@ void initServerConfig(void) {
     server.bindaddr_count = CONFIG_DEFAULT_BINDADDR_COUNT;
     for (j = 0; j < CONFIG_DEFAULT_BINDADDR_COUNT; j++)
         server.bindaddr[j] = zstrdup(default_bindaddr[j]);
-    memset(server.listeners, 0x00, sizeof(server.listeners));
+    redisRvvMemset(server.listeners, 0x00, sizeof(server.listeners));
     server.active_expire_enabled = 1;
     server.allow_access_expired = 0;
     server.allow_access_trimmed = 0;
@@ -2415,7 +2426,7 @@ void initServerConfig(void) {
     server.active_defrag_configuration_changed = 0;
     server.notify_keyspace_events = 0;
     server.blocked_clients = 0;
-    memset(server.blocked_clients_by_type,0,
+    redisRvvMemset(server.blocked_clients_by_type,0,
            sizeof(server.blocked_clients_by_type));
     server.shutdown_asap = 0;
     server.crashing = 0;
@@ -2904,7 +2915,7 @@ void resetServerStats(void) {
         server.inst_metric[j].idx = 0;
         server.inst_metric[j].last_sample_base = 0;
         server.inst_metric[j].last_sample_value = 0;
-        memset(server.inst_metric[j].samples,0,
+        redisRvvMemset(server.inst_metric[j].samples,0,
             sizeof(server.inst_metric[j].samples));
     }
     server.stat_aof_rewrites = 0;
@@ -2929,7 +2940,7 @@ void resetServerStats(void) {
     atomicSet(server.stat_total_client_process_input_buff_events, 0);
     server.stat_eventloop_cycles_with_clients_input_buff_processing = 0;
     stat_prev_total_client_process_input_buff_events = 0;
-    memset(server.duration_stats, 0, sizeof(durationStats) * EL_DURATION_TYPE_NUM);
+    redisRvvMemset(server.duration_stats, 0, sizeof(durationStats) * EL_DURATION_TYPE_NUM);
     server.el_cmd_cnt_max = 0;
     server.stat_slowlog_count = 0;
     server.stat_slowlog_time_us_sum = 0;
@@ -2990,7 +3001,7 @@ void initServer(void) {
     server.clients_waiting_acks = listCreate();
     server.get_ack_from_slaves = 0;
     server.paused_actions = 0;
-    memset(server.client_pause_per_purpose, 0,
+    redisRvvMemset(server.client_pause_per_purpose, 0,
            sizeof(server.client_pause_per_purpose));
     server.postponed_clients = listCreate();
     server.events_processed_while_blocked = 0;
@@ -3116,7 +3127,7 @@ void initServer(void) {
     server.aof_last_write_errno = 0;
     server.repl_good_slaves_count = 0;
     server.last_sig_received = 0;
-    memset(server.io_threads_clients_num, 0, sizeof(server.io_threads_clients_num));
+    redisRvvMemset(server.io_threads_clients_num, 0, sizeof(server.io_threads_clients_num));
     atomicSetWithSync(server.running, 0);
     server.accum_call_count_since_ustime = 0;
     server.monotonic_us_when_ustime = 0;
@@ -3300,7 +3311,7 @@ void InitServerLast(void) {
  * and one should use the new key specs scheme.
  */
 void populateCommandLegacyRangeSpec(struct redisCommand *c) {
-    memset(&c->legacy_range_key_spec, 0, sizeof(c->legacy_range_key_spec));
+    redisRvvMemset(&c->legacy_range_key_spec, 0, sizeof(c->legacy_range_key_spec));
 
     /* Set the movablekeys flag if we have a GETKEYS flag for modules.
      * Note that for native redis commands, we always have keyspecs,
@@ -4077,7 +4088,7 @@ void call(client *c, int flags) {
      * NOTE: even though we update the network bytes during nested calls we
      * only update the duration, since the outer-most call records the whole
      * duration. */
-    if (update_command_stats && !(c->flags & CLIENT_BLOCKED) &&
+    if (server.hotkeys && update_command_stats && !(c->flags & CLIENT_BLOCKED) &&
         (!server.execution_nesting || server.in_exec))
     {
         /* First we need to prepare the hotkeyStats for updates */
@@ -4172,15 +4183,17 @@ void call(client *c, int flags) {
      * of the current command. */
     if (update_command_stats && !(c->flags & CLIENT_BLOCKED)) {
         /* Update the current cmd's keys with the commands output bytes */
-        hotkeyMetrics metrics =
-            {0, c->net_output_bytes_curr_cmd + c->net_input_bytes_curr_cmd};
-        hotkeyStatsUpdateCurrentCmd(server.hotkeys, metrics);
+        if (server.hotkeys) {
+            hotkeyMetrics metrics =
+                {0, c->net_output_bytes_curr_cmd + c->net_input_bytes_curr_cmd};
+            hotkeyStatsUpdateCurrentCmd(server.hotkeys, metrics);
 
-        /* Just like curr cmd setup we only do the cleanup in case we are not in
-         * a nested command. For MULTI/EXEC, we do cleanup for each individual
-         * command. */
-        if (!server.execution_nesting || server.in_exec)
-            hotkeyStatsPostCurrentCmd(server.hotkeys);
+            /* Just like curr cmd setup we only do the cleanup in case we are not in
+             * a nested command. For MULTI/EXEC, we do cleanup for each individual
+             * command. */
+            if (!server.execution_nesting || server.in_exec)
+                hotkeyStatsPostCurrentCmd(server.hotkeys);
+        }
     }
 
     /* Clear the original argv.
@@ -4343,14 +4356,36 @@ void preprocessCommand(client *c, pendingCommand *pcmd) {
     if (pcmd->argc == 0)
         return;
 
-    /* Check if we can reuse the previous command instead of looking it up.
-     * The previous command is either the penultimate pending command (if it exists), or c->lastcmd. */
+    /* Reuse either of the two preceding commands from the pending list or the
+     * per-client cache. Two entries cover alternating SET/GET traffic without
+     * another case-insensitive dictionary hash and lookup. */
     struct redisCommand *last_cmd = pcmd->prev ? pcmd->prev->cmd : c->lastcmd;
-
-    if (isCommandReusable(last_cmd, pcmd->argv[0]))
-        pcmd->cmd = last_cmd;
+    struct redisCommand *second_last_cmd;
+    if (!pcmd->prev)
+        second_last_cmd = c->lastcmd2;
+    else if (pcmd->prev->prev)
+        second_last_cmd = pcmd->prev->prev->cmd;
     else
+        second_last_cmd = c->lastcmd;
+
+    /* Once a parsed pipeline has at least two entries, the command two places
+     * back is as likely as the immediately preceding command for homogeneous
+     * traffic and more likely for common alternating traffic. Probe it first
+     * to avoid an almost-always-failing comparison in the latter case. */
+    struct redisCommand *first_candidate = last_cmd;
+    struct redisCommand *second_candidate = second_last_cmd;
+    if (pcmd->prev && pcmd->prev->prev) {
+        first_candidate = second_last_cmd;
+        second_candidate = last_cmd;
+    }
+
+    if (isCommandReusable(first_candidate, pcmd->argv[0])) {
+        pcmd->cmd = first_candidate;
+    } else if (isCommandReusable(second_candidate, pcmd->argv[0])) {
+        pcmd->cmd = second_candidate;
+    } else {
         pcmd->cmd = lookupCommand(pcmd->argv, pcmd->argc);
+    }
 
     if (!pcmd->cmd) {
         pcmd->read_error = CLIENT_READ_COMMAND_NOT_FOUND;
@@ -4364,7 +4399,13 @@ void preprocessCommand(client *c, pendingCommand *pcmd) {
         return;
     }
 
-    pcmd->keys_result = (getKeysResult)GETKEYS_RESULT_INIT;
+    if (pcmd->flags & PENDING_CMD_FLAG_BORROWED_VALUE) {
+        pcmd->keys_result.numkeys = 0;
+        pcmd->keys_result.size = MAX_KEYS_BUFFER - 2;
+        pcmd->keys_result.keys = NULL;
+    } else {
+        pcmd->keys_result = (getKeysResult)GETKEYS_RESULT_INIT;
+    }
     int num_keys = extractKeysAndSlot(pcmd->cmd, pcmd->argv, pcmd->argc,
                                       &pcmd->keys_result, &pcmd->slot);
     if (num_keys < 0) {
@@ -4430,6 +4471,8 @@ int processCommand(client *c) {
         if (!cmd) {
             if (isCommandReusable(c->lastcmd, c->argv[0]))
                 cmd = c->lastcmd;
+            else if (isCommandReusable(c->lastcmd2, c->argv[0]))
+                cmd = c->lastcmd2;
             else
                 cmd = lookupCommand(c->argv, c->argc);
         }
@@ -4448,7 +4491,9 @@ int processCommand(client *c) {
             cmd = NULL;
         }
 
-        c->cmd = c->lastcmd = c->realcmd = cmd;
+        c->cmd = c->realcmd = cmd;
+        if (cmd != c->lastcmd) c->lastcmd2 = c->lastcmd;
+        c->lastcmd = cmd;
         sds err;
         if (!commandCheckExistence(c, &err)) {
             rejectCommandSds(c, err);
@@ -6052,7 +6097,7 @@ const char *getSafeInfoString(const char *s, size_t len, char **tmp) {
     if (mempbrk(s, len, unsafe_info_chars,sizeof(unsafe_info_chars)-1)
         == NULL) return s;
     char *new = *tmp = zmalloc(len + 1);
-    memcpy(new, s, len);
+    redisRvvMemcpy(new, s, len);
     new[len] = '\0';
     return memmapchars(new, len, unsafe_info_chars, unsafe_info_chars_substs,
                        sizeof(unsafe_info_chars)-1);
@@ -7644,7 +7689,7 @@ void loadDataFromDisk(void) {
             {
                 rsi_is_valid = 1;
                 if (!iAmMaster()) {
-                    memcpy(server.replid,rsi.repl_id,sizeof(server.replid));
+                    redisRvvMemcpy(server.replid,rsi.repl_id,sizeof(server.replid));
                     server.master_repl_offset = rsi.repl_offset;
                     /* If this is a replica, create a cached master from this
                      * information, in order to allow partial resynchronizations
@@ -7655,7 +7700,7 @@ void loadDataFromDisk(void) {
                     /* If this is a master, we can save the replication info
                      * as secondary ID and offset, in order to allow replicas
                      * to partial resynchronizations with masters. */
-                    memcpy(server.replid2,rsi.repl_id,sizeof(server.replid));
+                    redisRvvMemcpy(server.replid2,rsi.repl_id,sizeof(server.replid));
                     server.second_replid_offset = rsi.repl_offset+1;
                     /* Rebase master_repl_offset from rsi.repl_offset. */
                     server.master_repl_offset += rsi.repl_offset;
